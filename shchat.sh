@@ -407,8 +407,7 @@ main()
          )
          ;; 
     esac
-echo "$summary" >>debug.log
-echo "$prompt" >>debug.log    
+
     payload=$(printf '%s' "${prompt}" | json_make_user_msg)
 
     # and send it to llm (with MCP tool-loop)
