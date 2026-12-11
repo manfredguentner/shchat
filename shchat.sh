@@ -26,11 +26,11 @@ set -eu
 ## Configuration
 
 # llm server
-lurl="http://192.168.178.67:9931"
+lurl="http://127.0.0.1:9931"
 #lapikey="e1d3e55943f0c37c45ed8b30be40ad44d3c6af00680fcaaedfc0033183447d8b"
 lapikey=""
 # MCP 2.0 tool server
-turl="http://192.168.178.18:8000/mcp"
+turl="http://127.0.0.1:8000/mcp"
 
 
 ## End of Configuration
