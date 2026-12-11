@@ -1,0 +1,18 @@
+{
+  "name": "fetch_memory",
+  "description": "Reads the full content of a specific memory file. Provide the absolute or relative path to the .txt file.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "The path to the memory file (e.g., /home/user/serv/memory/files/2023-10-27-12-00-00-memory.txt)"
+      }
+    },
+    "required": [
+      "path"
+    ],
+    "additionalProperties": false
+  }
+}
+

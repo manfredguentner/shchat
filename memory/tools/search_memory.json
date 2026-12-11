@@ -1,0 +1,18 @@
+{
+  "name": "search_memory",
+  "description": "Searches through the long-term memory files for a specific term. Returns a JSON list of matches including file path, line number, and the context snippet.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "The search term or phrase to look for in the memory."
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  }
+}
+

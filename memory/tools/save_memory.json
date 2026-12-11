@@ -1,0 +1,18 @@
+{
+  "name": "save_memory",
+  "description": "Saves a text snippet into a long-term memory file. The content is stored as plain UTF8 text in a timestamped file.",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "content": {
+        "type": "string",
+        "description": "The UTF8 text content to be saved as memory."
+      }
+    },
+    "required": [
+      "content"
+    ],
+    "additionalProperties": false
+  }
+}
+
