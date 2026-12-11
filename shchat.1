@@ -1,0 +1,228 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.Dd December 11, 2026
+.Dt SHCHAT 1
+.Os
+.Sh NAME
+.Nm shchat
+.Nd terminal AI chat frontend with MCP support written in POSIX shell
+.Sh SYNOPSIS
+.Nm
+.Op Fl h
+.Op Fl l
+.Op Fl p
+.Op Fl c Ar character
+.Op Fl n Ar name
+.Op Fl s Ar mode
+.Op Fl d Ar character
+.Sh DESCRIPTION
+.Nm
+is a terminal-based AI chat frontend written primarily in POSIX shell.
+
+It communicates with a local or remote OpenAI-compatible API endpoint
+and optionally integrates MCP (Model Context Protocol) tools.
+
+The program was created as a proof of concept for integrating local
+LLMs and MCP tools using POSIX shell and a small set of traditional
+Unix utilities.
+
+Chat sessions, summaries, memories and configuration files are stored
+locally below:
+
+.Pp
+.Pa ~/.ai_chat/
+
+.Pp
+The application supports multiple character profiles and maintains
+independent chat histories for each profile.
+
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl c Ar character
+Select or create a character profile.
+
+.It Fl n Ar name
+Set the user name.
+
+.It Fl s Ar mode
+Select the summary mode.
+
+The following modes are available:
+
+.Bl -bullet -compact
+.It
+0 - no summarization
+
+.It
+1 - maintain a chat summary
+
+.It
+2 - maintain chat, user and AI summaries
+
+.It
+3 - experimental MCP-based memory storage
+.El
+
+.It Fl l
+List available character profiles.
+
+.It Fl d Ar character
+Delete a character profile and all associated data.
+
+.It Fl p
+Create a profile with a minimal system prompt.
+
+.It Fl h
+Display usage information.
+.El
+
+.Sh SLASH COMMANDS
+The following commands are available during a chat session:
+
+.Bl -tag -width "/selectchat"
+.It Ic /clear
+Redraw the chat display.
+
+.It Ic /pager
+Browse the current chat history.
+
+.It Ic /source
+Display raw message contents.
+
+.It Ic /edit
+Edit the chat JSON file using
+.Ev EDITOR .
+
+.It Ic /newchat
+Create a new chat session.
+
+.It Ic /selectchat
+Switch to another chat.
+
+.It Ic /renamechat
+Rename the current chat.
+
+.It Ic /deletechat
+Delete a chat session.
+
+.It Ic /reset
+Reset the current conversation context.
+
+.It Ic /reasoning
+Toggle model reasoning mode.
+
+.It Ic /submit
+Toggle submit key behavior.
+
+.It Ic /help
+Display help.
+
+.It Ic /quit
+Exit the application.
+
+.It Ic /exit
+Exit the application.
+.El
+
+.Sh FILES
+.Bl -tag -width "~/.ai_chat/character/system_prompt.txt"
+.It Pa ~/.ai_chat/
+Application data directory.
+
+.It Pa ~/.ai_chat/character/config.json
+Character configuration.
+
+.It Pa ~/.ai_chat/character/system_prompt.txt
+System prompt.
+
+.It Pa ~/.ai_chat/character/summary_prompt.txt
+Chat summary prompt.
+
+.It Pa ~/.ai_chat/character/user_summary_prompt.txt
+User memory prompt.
+
+.It Pa ~/.ai_chat/character/llm_summary_prompt.txt
+AI memory prompt.
+
+.It Pa ~/.ai_chat/character/usermemory.txt
+Extracted user memory.
+
+.It Pa ~/.ai_chat/character/llmmemory.txt
+Extracted AI memory.
+
+.It Pa ~/.ai_chat/character/chats/
+Chat storage directory.
+.El
+
+.Sh ENVIRONMENT
+.Bl -tag -width EDITOR
+.It Ev EDITOR
+Editor used by the
+.Ic /edit
+command.
+.El
+
+.Sh DEPENDENCIES
+.Nm
+requires:
+
+.Bl -bullet -compact
+.It
+POSIX shell
+.It
+curl
+.It
+jq
+.It
+md2ansi
+.It
+shui-tools
+.El
+
+.Pp
+Optional:
+
+.Bl -bullet -compact
+.It
+tinymcp
+.El
+
+.Sh MCP SUPPORT
+If an MCP server is reachable,
+.Nm
+automatically discovers available tools and makes them available to
+the language model.
+
+The current implementation supports a single MCP endpoint and is
+primarily intended for local and home-lab environments.
+
+.Sh TESTED CONFIGURATION
+.Nm
+has only been tested with:
+
+.Bl -bullet -compact
+.It
+llama.cpp
+.Pq llama-server
+.It
+Gemma 4 models
+.El
+
+Other OpenAI-compatible implementations may work but have not been
+tested.
+
+.Sh PHILOSOPHY
+.Nm
+favors simple files, local execution, inspectable data structures
+and traditional Unix tools over large frameworks and heavyweight
+software stacks.
+
+The project serves both as a useful chat client and as a practical
+learning platform for POSIX shell, local LLMs and MCP integration.
+
+.Sh AUTHORS
+.An Manfred Güntner
+
+.Sh LICENSE
+BSD 2-Clause License.
+
