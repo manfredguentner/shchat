@@ -11,7 +11,7 @@
 #
 # Requires shui-tools, jq, curl, md2ansi
 # https://github.com/manfredguentner/shui-tools
-# https://github.com/manfredguentner/md2ansi.pl
+# https://github.com/manfredguentner/md2ansi.pl/
 #
 # Requieres tinymcp IF -s3 is used. -s3 is VERY EXPERIMENTAL !!
 # https://github.com/manfredguentner/tinymcp
@@ -1186,7 +1186,7 @@ echo "$tmp" >>debug.log
   else
     summary="${tmp}"
   fi
-echo "$summary" >>debug.log
+  
   # predefine 
   llm_tools_json=""
 
