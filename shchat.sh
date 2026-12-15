@@ -9,28 +9,30 @@
 #    MCP is meant for @home and supports only one URL
 #     
 #
-# Requires shui-tools, jq, curl, md2ansi
+# Requires shui-tools, awk, curl, md2ansi
 # https://github.com/manfredguentner/shui-tools
-# https://github.com/manfredguentner/md2ansi.pl/
+# https://github.com/manfredguentner/md2ansi.pl
 #
 # Requieres tinymcp IF -s3 is used. -s3 is VERY EXPERIMENTAL !!
 # https://github.com/manfredguentner/tinymcp
+# -s works only once on character creation. But you may change
+# its value in the characters config.json manually. <<EXPERIMENTAL
 # 
 # Requires $EDITOR to be set (shedit likes it too)
 #
 ##########################################################################
 
-##########################################################################
 set -eu
+
 
 ## Configuration
 
 # llm server
-lurl="http://127.0.0.1:9931"
+lurl="http://192.168.178.67:9931"
 #lapikey="e1d3e55943f0c37c45ed8b30be40ad44d3c6af00680fcaaedfc0033183447d8b"
 lapikey=""
 # MCP 2.0 tool server
-turl="http://127.0.0.1:8000/mcp"
+turl="http://192.168.178.18:8000/mcp"
 
 
 ## End of Configuration
@@ -50,7 +52,7 @@ main()
     # width and height of terminal or default
     twidth=$(stty size | cut -d' ' -f2)
     theight=$(stty size | cut -d' ' -f1)
-    twidth="${twidth:-79}"
+    twidth="${twidth:-80}"
     theight="${theight:-0}"
 
     # program just startet and we display old chat if available
@@ -161,6 +163,7 @@ main()
       /pager|"#escp#"|pg)
         # pager to scroll back on long answers or the whole chat
         chatdbuf_len=$(wc -l <"${chatdbuf}")
+
         if [ "${chatdbuf_len}" -gt "${theight}" ]; then
           #cat "${chatdbuf}" | shselect -L -r0
            shselect -L -r0 <"${chatdbuf}"
@@ -174,11 +177,13 @@ main()
         # as pager but shows the original message unfiltered
         tmp=$(json_len "${chatson}")
         if [ "${tmp}" -gt 0 ]; then
-          jq -j '
-                .[] | 
-                " \(if .name == null then "null" else .name end):\n\n" +
-                "\(if .content == null then "null" else .content end)\n\n"' \
-             "${chatson}" | shselect -L -r0
+          shjt each < "${chatson}" | while IFS= read -r _src_item; do
+            _src_n=$(printf '%s\n' "${_src_item}" | 
+                  shjt get -r name 2>/dev/null) || _src_n="null"
+            _src_c=$(printf '%s\n' "${_src_item}" | 
+                  shjt get -r content 2>/dev/null) || _src_c="null"
+            printf ' %s:\n\n%s\n\n' "${_src_n}" "${_src_c}"
+          done | shselect -L -r0
           init=0
         else
           printf "\033[3A"
@@ -233,9 +238,6 @@ main()
         fi
       ;;
       /deletechat)
-# TODO: is all cleaned up
-# nichts löschen was nicht existiert mit -f prüfen
-# chatdbuf.txt prüfen
         # deletes a chat
         set +e
         tmp=$(find "${path}"/chats/ -maxdepth 1 -name "*-chatson.json" |
@@ -267,7 +269,6 @@ main()
         continue
       ;;
       /renamechat)
-# TODO are all files renamed ?
         # rename the current chat
         set +e
         tmp=$(printf "%s" "${chatprefix}" | shedit -o)
@@ -314,9 +315,16 @@ main()
       ;;
       /clr|/clear)
         # redraw screen
+        clear
         init=0
         continue
       ;;
+      /redraw|"#escr#")
+       # re-render double buffer
+        init=0
+        printf "" >"${chatdbuf}"
+        continue
+      ;;  
       /edit)
         # edit chat JSON. There is a backup ;)
         cp "${chatson}" "${chatson}.preedit"
@@ -362,13 +370,14 @@ main()
                         s/{{cols}}/${twidth}/g"
     )
     # the chat
-    tmp=$(jq -j '
-            .[] | 
-            "*\(if .name == null then "null" else .name end):*\n" +
-            "```text\n" +
-            "\(if .content == null then "null" else .content end)\n" +
-            "```\n"
-            ' "${chatson}"
+    tmp=$(
+      shjt each < "${chatson}" | while IFS= read -r _ctx_item; do
+        _ctx_n=$(printf '%s\n' "${_ctx_item}" | \
+                 shjt get -r name 2>/dev/null) || _ctx_n="null"
+        _ctx_c=$(printf '%s\n' "${_ctx_item}" | \
+                 shjt get -r content 2>/dev/null) || _ctx_c="null"
+        printf '*%s:*\n```text\n%s\n```\n' "${_ctx_n}" "${_ctx_c}"
+      done
     )
     # the memories
     usermemory=$(sed "s/{{char}}/${char}/g; s/{{you}}/${you}/g" \
@@ -424,19 +433,7 @@ main()
                  break
       }
 
-      tc_len=$(printf '%s' "${response}" |
-        jq -r '
-          if (type == "object") and
-             (.choices | type == "array") and
-             (.choices[0] | type == "object") and
-             (.choices[0].message | type == "object") and
-             (.choices[0].message.tool_calls | type == "array")
-          then (.choices[0].message.tool_calls | length)
-          else 0
-          end
-        ' 2>/dev/null || echo 0
-      )
-      tc_len="${tc_len:-0}"
+      tc_len=$(printf '%s' "${response}" | json_tool_calls_len)
 
       if [ "${t_on}" -ne 1 ] || [ "${tc_len}" -eq 0 ]; then
         break
@@ -457,79 +454,22 @@ main()
       fi
 
       tool_iter=$((tool_iter + 1))
-      msg=$(printf '%s' "${response}" |
-        jq -c '
-          .choices[0].message | {
-            role: (.role // "assistant"),
-            content: (.content // null),
-            tool_calls: .tool_calls
-          }
-        '
-      )
-
-      payload=$(printf '%s\n%s\n' "${payload}" "${msg}" |
-        jq -sc '.[0] + [.[1]]'
-      )
+      msg=$(printf '%s' "${response}" | json_build_assistant_tc_msg)
+      payload=$(json_array_append "${payload}" "${msg}")
 
       tc_i=0
       while [ "${tc_i}" -lt "${tc_len}" ]; do
         tc=$(printf '%s' "${response}" |
-          jq -c --argjson i "${tc_i}" '.choices[0].message.tool_calls[$i]'
-        )
-        tc_id=$(printf '%s' "${tc}" |
-          jq -r '
-              if (type == "object") and (.id != null) and (.id != false) then 
-                .id 
-              else 
-                "" 
-              end'
-        )
-        tc_name=$(printf '%s' "${tc}" |
-          jq -r '
-              if (type == "object") 
-                and (.function | type == "object") 
-                and (.function.name != null) 
-                and (.function.name != false) 
-              then 
-                .function.name 
-              else 
-                "" 
-              end'
-        )
-        tc_args=$(printf '%s' "${tc}" |
-          jq -c '
-            if (type == "object") and (.function | type == "object") then
-              .function.arguments as $a |
-              if ($a | type == "string") then
-                if $a == "" then {} else (try ($a | fromjson) catch {}) end
-              elif ($a | type == "number") then
-                $a
-              elif ($a | type == "object") then
-                $a
-              else
-                {}
-              end
-            else
-              {}
-            end
-          '
-        )
+          shjt get choices 0 message tool_calls "${tc_i}" 2>/dev/null) || tc=""
+        json_parse_tc "${tc}"
 
         printf "\r\033[K\033[90m[Tool: %s]\033[0m" "${tc_name}"
         tc_res=$(call_mcp_tool "${tc_name}" "${tc_args}" "${mcp_id}")
         mcp_id=$((mcp_id + 1))
 
         tc_msg=$(printf '%s' "${tc_res}" |
-          jq -Rsc --arg id "${tc_id}" --arg name "${tc_name}" '{
-            role: "tool",
-            tool_call_id: $id,
-            name: $name,
-            content: .
-          }'
-        )
-        payload=$(printf '%s\n%s\n' "${payload}" "${tc_msg}" |
-          jq -sc '.[0] + [.[1]]'
-        )
+          json_build_tool_msg "${tc_id}" "${tc_name}")
+        payload=$(json_array_append "${payload}" "${tc_msg}")
 
         tc_i=$((tc_i + 1))
       done
@@ -609,6 +549,7 @@ do_summary()
   # no tools allowed in sumamry
   old_llm_tools_json="${llm_tools_json}"
   llm_tools_json=""
+  cslice=""
 
   # maybe first run ?
   if [ -f "${chatson}.back" ]; then
@@ -625,16 +566,33 @@ do_summary()
     # get the slices to be summed up
     # check if there are 8 messages  
 
-    cslice=$(jq -j '
-        select(length > 8) |
-        .[:-8][] |
-        select(type != "object" or .role != "database") |
-        "*\(.name):*\n" +
-        "```text\n" +
-        "\(.content)\n" +
-        "```\n\n"
-        ' "${chatson}"
-    )
+    tmp=$(json_len "${chatson}")
+    if [ "${tmp}" -gt 8 ]; then
+      _sum_cut=$((tmp - 8))
+      _sum_i=0
+      cslice=$(
+        shjt each < "${chatson}" | while IFS= read -r _sum_item; do
+          if [ "${_sum_i}" -ge "${_sum_cut}" ]; then
+            break
+          fi
+          _sum_i=$((_sum_i + 1))
+          case "${_sum_item}" in
+            '{'*)
+              _sum_role=$(printf '%s\n' "${_sum_item}" | \
+                          shjt get -r role 2>/dev/null) || _sum_role=""
+              if [ "${_sum_role}" = "database" ]; then
+                continue
+              fi
+              ;;
+          esac
+          _sum_n=$(printf '%s\n' "${_sum_item}" | \
+                   shjt get -r name 2>/dev/null) || _sum_n="null"
+          _sum_c=$(printf '%s\n' "${_sum_item}" | \
+                   shjt get -r content 2>/dev/null) || _sum_c="null"
+          printf '*%s:*\n```text\n%s\n```\n\n' "${_sum_n}" "${_sum_c}"
+        done
+      )
+    fi
 
     summary_prompt="${summary_prompt}\n${cslice}"
     # Create a json for llm
@@ -654,16 +612,21 @@ do_summary()
     cp "${chatext}" "${chatext}.backup"
     printf "%s\n" "${answer}" >"${chatext}"
 
-    # remove all blocks the last 8 messages
+    # remove all blocks except the last 8 messages
 
     tmp=$(json_len "${chatson}")
     if [ "${tmp}" -gt 8 ]; then
-      jq 'if length > 8 then .[-8:] else . end' "${chatson}" > "${chatson}.tmp"
+      printf '%s\n' "[]" > "${chatson}.tmp"
+      shjt each < "${chatson}" | tail -n 8 | while IFS= read -r _sum_el; do
+        printf '%s' "${_sum_el}" |
+          shjt set -i "${chatson}.tmp" -p -j - - > "${chatson}.tmp2"
+        mv "${chatson}.tmp2" "${chatson}.tmp"
+      done
       cp "${chatson}" "${chatson}.back"
       mv "${chatson}.tmp" "${chatson}"
       # reset double buffer
       printf "" >"${chatdbuf}"
-      init=0
+#      init=0
     fi
   fi
   ## end of chat summary
@@ -721,11 +684,36 @@ do_summary()
     # is there a backup to compare to ?
     if [ "${first_run}" -eq 0 ]; then
       meta_msgs=$(print_meta_prompt |
-        jq -Rs --rawfile old "${chatson}.back" --rawfile new "${chatson}" '
-          split("{{OLD}}") | join($old) |
-          split("{{NEW}}") | join($new) |
-          [{ role: "user", content: . }]
-        '
+        awk -v fold="${chatson}.back" -v fnew="${chatson}" '
+          function readfile(f,    line, s) {
+            s = ""
+            while ((getline line < f) > 0) {
+              s = s line "\n"
+            }
+            close(f)
+            return s
+          }
+          function rep(str, pat, val,    i, plen, out) {
+            out = ""
+            plen = length(pat)
+            while ((i = index(str, pat)) > 0) {
+              out = out substr(str, 1, i - 1) val
+              str = substr(str, i + plen)
+            }
+            return out str
+          }
+          BEGIN {
+            old = readfile(fold)
+            new = readfile(fnew)
+            txt = ""
+          }
+          { txt = txt $0 "\n" }
+          END {
+            txt = rep(txt, "{{OLD}}", old)
+            txt = rep(txt, "{{NEW}}", new)
+            printf "%s", txt
+          }
+        ' | json_make_user_msg
       )
 
       # switch tools back on for memory extraction
@@ -739,19 +727,7 @@ do_summary()
           break
         }
 
-        tc_len=$(printf '%s' "${response}" |
-          jq -r '
-            if (type == "object") and
-               (.choices | type == "array") and
-               (.choices[0] | type == "object") and
-               (.choices[0].message | type == "object") and
-               (.choices[0].message.tool_calls | type == "array")
-            then (.choices[0].message.tool_calls | length)
-            else 0
-            end
-          ' 2>/dev/null || echo 0
-        )
-        tc_len="${tc_len:-0}"
+        tc_len=$(printf '%s' "${response}" | json_tool_calls_len)
 
         if [ "${tc_len}" -eq 0 ] || [ "${meta_iter}" -ge 10 ]; then
           break
@@ -759,76 +735,22 @@ do_summary()
 
         meta_iter=$((meta_iter + 1))
 
-        msg=$(printf '%s' "${response}" |
-          jq -c '
-            .choices[0].message | {
-              role: (.role // "assistant"),
-              content: (.content // null),
-              tool_calls: .tool_calls
-            }
-          '
-        )
-        meta_msgs=$(printf '%s\n%s\n' "${meta_msgs}" "${msg}" |
-          jq -sc '.[0] + [.[1]]'
-        )
+        msg=$(printf '%s' "${response}" | json_build_assistant_tc_msg)
+        meta_msgs=$(json_array_append "${meta_msgs}" "${msg}")
 
         tc_i=0
         while [ "${tc_i}" -lt "${tc_len}" ]; do
           tc=$(printf '%s' "${response}" |
-            jq -c --argjson i "${tc_i}" '.choices[0].message.tool_calls[$i]'
-          )
-          tc_id=$(printf '%s' "${tc}" |
-            jq -r '
-              if (type == "object") and (.id != null) and (.id != false) then
-                .id
-              else
-                ""
-              end'
-          )
-          tc_name=$(printf '%s' "${tc}" |
-            jq -r '
-              if (type == "object")
-                and (.function | type == "object")
-                and (.function.name != null)
-                and (.function.name != false)
-              then
-                .function.name
-              else
-                ""
-              end'
-          )
-          tc_args=$(printf '%s' "${tc}" |
-            jq -c '
-              if (type == "object") and (.function | type == "object") then
-                .function.arguments as $a |
-                if ($a | type == "string") then
-                  if $a == "" then {} else (try ($a | fromjson) catch {}) end
-                elif ($a | type == "object") then
-                  $a
-                else
-                  {}
-                end
-              else
-                {}
-              end
-            '
-          )
+            shjt get choices 0 message tool_calls "${tc_i}" 2>/dev/null) || tc=""
+          json_parse_tc "${tc}"
 
           printf "\033[90m[%s]\033[0m" "${tc_name}"
           tc_res=$(call_mcp_tool "${tc_name}" "${tc_args}" "${meta_mcp_id}")
           meta_mcp_id=$((meta_mcp_id + 1))
 
           tc_msg=$(printf '%s' "${tc_res}" |
-            jq -Rsc --arg id "${tc_id}" --arg name "${tc_name}" '{
-              role: "tool",
-              tool_call_id: $id,
-              name: $name,
-              content: .
-            }'
-          )
-          meta_msgs=$(printf '%s\n%s\n' "${meta_msgs}" "${tc_msg}" |
-            jq -sc '.[0] + [.[1]]'
-          )
+            json_build_tool_msg "${tc_id}" "${tc_name}")
+          meta_msgs=$(json_array_append "${meta_msgs}" "${tc_msg}")
 
           tc_i=$((tc_i + 1))
         done
@@ -852,24 +774,21 @@ call_mcp_tool()
   _id="$3"
   _body="/tmp/aichat.tool.${USER:-user}.$$"
 
-  _req=$(printf '%s' "${_args}" |
-    jq -c --argjson id "${_id}" --arg name "${_name}" '{
-      jsonrpc: "2.0",
-      id: $id,
-      method: "tools/call",
-      params: {
-        name: $name,
-        arguments: .,
-        _meta: {
-          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-          "io.modelcontextprotocol/clientInfo": {
-            name: "sh-chat",
-            version: "1.0.0"
-          },
-          "io.modelcontextprotocol/clientCapabilities": {}
-        }
-      }
-    }'
+  _req=$(
+    printf '%s' "${_args}" |
+      shjt set -N -j - params arguments \
+    | shjt set -s "2.0" jsonrpc \
+    | shjt set -j "${_id}" id \
+    | shjt set -s "tools/call" method \
+    | shjt set -s "${_name}" params name \
+    | shjt set -s "2026-07-28" \
+                   params _meta "io.modelcontextprotocol/protocolVersion" \
+    | shjt set -s "sh-chat" \
+                   params _meta "io.modelcontextprotocol/clientInfo" name \
+    | shjt set -s "1.0.0" \
+                   params _meta "io.modelcontextprotocol/clientInfo" version \
+    | shjt set -j '{}' \
+                   params _meta "io.modelcontextprotocol/clientCapabilities"
   )
 
   _code=$(curl -sS --connect-timeout 2 --max-time 30 \
@@ -909,43 +828,108 @@ call_mcp_tool()
     return 0
   fi
 
-  printf '%s' "${_resp}" | jq -r '
-    if . == null then
-      halt_error(1)
-    elif type != "object" then
-      tojson
-    elif .error then
-      if (.error | type == "object") and .error.message then
-        "MCP error: \(.error.message)"
-      else
-        "MCP error: \(.error | tojson)"
-      end
-    elif (.result | type == "object") then
-      if (.result.content | type == "array")
-         and ((.result.content | length) > 0)
-      then
-        (
-          [
-            .result.content[] |
-            if (type == "object") and .type == "text" then
-              (.text | tostring)
+  _cmp_r=$(printf '%s' "${_resp}" | shjt get 2>/dev/null) || {
+    printf 'MCP tool error: invalid JSON\n'
+    return 0
+  }
+
+  case "${_cmp_r}" in
+    ""|null)
+      printf 'MCP tool error: invalid JSON\n'
+      return 0
+      ;;
+    '{'*) ;;
+    *)
+      printf '%s\n' "${_cmp_r}"
+      return 0
+      ;;
+  esac
+
+  _cmp_err=$(printf '%s' "${_cmp_r}" | \
+             shjt get error 2>/dev/null) || _cmp_err=""
+
+  case "${_cmp_err}" in
+    ""|null|false) ;;
+    '{'*)
+      _cmp_emsg=$(printf '%s' "${_cmp_err}" | \
+                  shjt get message 2>/dev/null) || _cmp_emsg=""
+
+      case "${_cmp_emsg}" in
+        ""|null|false)
+          printf 'MCP error: %s\n' "${_cmp_err}"
+          ;;
+        *)
+          _cmp_emsg=$(printf '%s' "${_cmp_emsg}" | \
+                      shjt get -r 2>/dev/null) || _cmp_emsg=""
+          printf 'MCP error: %s\n' "${_cmp_emsg}"
+          ;;
+      esac
+      return 0
+      ;;
+    *)
+      printf 'MCP error: %s\n' "${_cmp_err}"
+      return 0
+      ;;
+  esac
+
+  _cmp_res=$(printf '%s' "${_cmp_r}" | \
+             shjt get result 2>/dev/null) || _cmp_res=""
+
+  case "${_cmp_res}" in
+    '{'*)
+      _cmp_cont=$(printf '%s' "${_cmp_res}" | \
+                  shjt get content 2>/dev/null) || _cmp_cont=""
+
+      case "${_cmp_cont}" in
+        '['*)
+          _cmp_clen=$(printf '%s' "${_cmp_cont}" | \
+                      shjt len 2>/dev/null) || _cmp_clen=0
+
+          if [ "${_cmp_clen}" -gt 0 ]; then
+            _cmp_joined=$(
+              printf '%s\n' "${_cmp_cont}" | \
+              shjt each | while IFS= read -r _cmp_el; do
+                case "${_cmp_el}" in
+                  '{'*)
+                    _cmp_type=$(printf '%s' "${_cmp_el}" | \
+                                shjt get -r type 2>/dev/null) || _cmp_type=""
+                    if [ "${_cmp_type}" = "text" ]; then
+                      _cmp_txt=$(printf '%s' "${_cmp_el}" | \
+                               shjt get -r text 2>/dev/null) || _cmp_txt="null"
+                      printf '%s\n' "${_cmp_txt}"
+                    else
+                      printf '%s\n' "${_cmp_el}"
+                    fi
+                    ;;
+                  *)
+                    printf '%s\n' "${_cmp_el}"
+                    ;;
+                esac
+              done
+            )
+            if [ -z "${_cmp_joined}" ]; then
+              printf '%s\n' "${_cmp_res}"
             else
-              tojson
-            end
-          ] | join("\n")
-        ) as $joined |
-        if $joined == "" then (.result | tojson) else $joined end
-      elif .result.structuredContent then
-        .result.structuredContent | tojson
-      else
-        .result | tojson
-      end
-    elif .result then
-      .result | tojson
-    else
-      tojson
-    end
-  ' 2>/dev/null || printf 'MCP tool error: invalid JSON\n'
+              printf '%s\n' "${_cmp_joined}"
+            fi
+            return 0
+          fi
+          ;;
+      esac
+      _cmp_sc=$(printf '%s' "${_cmp_res}" | \
+                shjt get structuredContent 2>/dev/null) || _cmp_sc=""
+      case "${_cmp_sc}" in
+        ""|null|false) printf '%s\n' "${_cmp_res}" ;;
+        *) printf '%s\n' "${_cmp_sc}" ;;
+      esac
+      ;;
+    ""|null|false)
+      printf '%s\n' "${_cmp_r}"
+      ;;
+    *)
+      printf '%s\n' "${_cmp_res}"
+      ;;
+  esac
 }
 
 call_llm()
@@ -954,45 +938,53 @@ call_llm()
   temper="$2"
   reason="$3"
 
+  _cl_temp=$(awk -v t="${temper}" '
+    BEGIN {
+      gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", t)
+      if (t ~ /^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/) {
+        printf "%.15g", t + 0
+      } else {
+        printf "0.5"
+      }
+    }
+  ')
+  case "${reason}" in
+    true|false) ;;
+    *) reason="false" ;;
+  esac
+
   payload=$(
-    printf '%s\n%s\n' "$messages" "${llm_tools_json:-[]}" |
-    jq -sc --arg temper "$temper" --argjson think "$reason" '
-      .[0] as $messages |
-      .[1] as $tools |
-      ($temper | gsub("^[ \t\r\n]+|[ \t\r\n]+$"; "")) as $t |
-      (if ($t | test(
-        "^-?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?$"))
-       then 
-        (try ($t | tonumber) catch 0.5)
-       else 
-        0.5
-       end) as $temp |
-      {
-        messages: $messages,
-        temperature: $temp,
-        top_p: 0.95,
-        top_k: 64,
-        min_p: 0.0,
-        repeat_penalty: 1.0,
-        max_tokens: 8192,
-        stream: false,
-        cache_prompt: true,
-        presence_penalty: 0.0,
-        frequency_penalty: 0.0,
-        return_progress: true,
-        timings_per_token: true,
-        chat_template_kwargs: {
-          enable_thinking: $think
-        }
-      } + (
-           if ($tools | type == "array") and ($tools | length > 0) then 
-             { tools: $tools } 
-           else 
-             {} 
-           end
-          )
-    '
+    printf '%s' "${messages}" |
+      shjt set -N -j - messages \
+    | shjt set -j "${_cl_temp}" temperature \
+    | shjt set -j 0.95 top_p \
+    | shjt set -j 64 top_k \
+    | shjt set -j 0.0 min_p \
+    | shjt set -j 1.0 repeat_penalty \
+    | shjt set -j 8192 max_tokens \
+    | shjt set -j false stream \
+    | shjt set -j true cache_prompt \
+    | shjt set -j 0.0 presence_penalty \
+    | shjt set -j 0.0 frequency_penalty \
+    | shjt set -j true return_progress \
+    | shjt set -j true timings_per_token \
+    | shjt set -j "${reason}" chat_template_kwargs enable_thinking
   )
+
+  _cl_tools="${llm_tools_json:-[]}"
+  case "${_cl_tools}" in
+    '['*)
+      _cl_tlen=$(printf '%s' "${_cl_tools}" | \
+                 shjt len 2>/dev/null) || _cl_tlen=0
+      if [ "${_cl_tlen}" -gt 0 ]; then
+        _cl_tmp="/tmp/aichat.pay.$$"
+        printf '%s\n' "${payload}" > "${_cl_tmp}"
+        payload=$(printf '%s' "${_cl_tools}" | \
+                  shjt set -i "${_cl_tmp}" -j - tools)
+        rm -f "${_cl_tmp}"
+      fi
+      ;;
+  esac
 
   if [ -n "${lapikey}" ]; then
     set -- -H "Authorization: Bearer ${lapikey}"
@@ -1039,15 +1031,16 @@ do_init()
 
   # create a simple config.json
   if [ ! -f "${path}//config.json" ]; then
-    jq -n --arg char "${char}" --arg user "${you}" '[{
-      character: $char,
-      user: $user,
-      chat: "",
-      summary: "",
-      reasoning: "true",
-      submit: "",
-      token: "0"
-    }]' >"${path}/config.json"
+    _di_cfg=$(
+      shjt set -N -s "${char}" character \
+      | shjt set -s "${you}" user \
+      | shjt set -s "" chat \
+      | shjt set -s "" summary \
+      | shjt set -s "true" reasoning \
+      | shjt set -s "" submit \
+      | shjt set -s "0" token
+    )
+    printf '[%s]\n' "${_di_cfg}" | shjt get -p > "${path}/config.json"
   fi
 
   # extract date prefix or create one
@@ -1132,39 +1125,51 @@ do_init()
     set --
   fi
   # method 1: /props
-  n_ctx=$(curl -sf "${lurl}/props" \
-  "$@" |
-    jq -r '
-      if (type == "object") and
-         (.default_generation_settings | type == "object") and
-         (.default_generation_settings.n_ctx != null) and
-         (.default_generation_settings.n_ctx | type != "boolean")
-      then .default_generation_settings.n_ctx
-      else 0
-      end
-    ' 2>/dev/null || echo 0)
-  n_ctx="${n_ctx:-0}"
+  n_ctx=0
+  _di_props=$(curl -sf "${lurl}/props" "$@" 2>/dev/null | \
+              shjt get 2>/dev/null) || _di_props=""
+
+  case "${_di_props}" in
+    '{'*)
+      _di_nc=$(printf '%s' "${_di_props}" | \
+            shjt get default_generation_settings n_ctx 2>/dev/null) || _di_nc=""
+
+      case "${_di_nc}" in
+        ""|null|true|false) n_ctx=0 ;;
+        *)
+          _di_nc=$(printf '%s' "${_di_nc}" | \
+                   shjt get -r 2>/dev/null) || _di_nc=0
+
+          case "${_di_nc}" in
+            ""|*[!0-9]*) n_ctx=0 ;;
+            *) n_ctx="${_di_nc}" ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
   
-  # method 2: /models. --arg m can be the model name
+  # method 2: /models.
   if [ -z "${n_ctx}" ] || [ "${n_ctx}" -eq 0 ]; then
-    n_ctx=$(
-      curl -sf "${lurl}/v1/models" \
-      "$@" |
-      jq -r --arg m "" '
-        (
-          objects | .data | arrays |
-          (
-            if $m != "" then
-              map(select(type == "object" and .id == $m))
-            else
-              .
-            end
-          ) |
-          .[0] | objects | .meta | objects | .n_ctx |
-          select(. != null and type != "boolean")
-        ) // 0
-      ' 2>/dev/null || echo 0
-    )
+    _di_models=$(curl -sf "${lurl}/v1/models" "$@" 2>/dev/null | \
+                 shjt get 2>/dev/null) || _di_models=""
+    case "${_di_models}" in
+      '{'*)
+        _di_nc=$(printf '%s' "${_di_models}" | \
+                 shjt get data 0 meta n_ctx 2>/dev/null) || _di_nc=""
+        case "${_di_nc}" in
+          ""|null|true|false) n_ctx=0 ;;
+          *)
+            _di_nc=$(printf '%s' "${_di_nc}" | \
+                     shjt get -r 2>/dev/null) || _di_nc=0
+            case "${_di_nc}" in
+              ""|*[!0-9]*) n_ctx=0 ;;
+              *) n_ctx="${_di_nc}" ;;
+            esac
+            ;;
+        esac
+        ;;
+    esac
     n_ctx="${n_ctx:-0}"
   fi
 
@@ -1180,13 +1185,13 @@ do_init()
   tmp=$(json_config_get "${path}/config.json" "summary")
   # modification of sumary is only possible at the creation
   # of char
-echo "$tmp" >>debug.log
+
   if [ "${tmp}" = "" ]; then
     json_config_set "${path}/config.json" "summary" "${summary}"  
   else
     summary="${tmp}"
   fi
-  
+
   # predefine 
   llm_tools_json=""
 
@@ -1241,38 +1246,64 @@ echo "$tmp" >>debug.log
       mcp_tools_raw=$(json_find_by_id 2 "tools" < "$_body")
     fi
     rm -f "$_body"
+
     # llm_tools_json is for the payload
-    llm_tools_json=$(printf '%s\n' "${mcp_tools_raw}" |
-      jq -c '
-        if type == "array" then
-          [
-            .[] |
-            select(type == "object") |
-            {
-              type: "function",
-              function: {
-                name: .name,
-                description: (.description // ""),
-                parameters: (
-                  if (.inputSchema | type == "object")
-                  then (.inputSchema | del(."$schema"))
-                  else { type: "object", properties: {} }
-                  end
-                )
-              }
-            }
-          ]
-        else empty
-        end
-      ' 2>/dev/null || true
-    )
+    _di_raw=$(printf '%s' "${mcp_tools_raw}" | shjt get 2>/dev/null) || _di_raw=""
+    case "${_di_raw}" in
+      '['*)
+        _di_tarr="/tmp/aichat.tools.$$"
+        printf '%s\n' "[]" > "${_di_tarr}"
+        printf '%s\n' "${_di_raw}" | shjt each | \
+        while IFS= read -r _di_tool; do
+          case "${_di_tool}" in
+            '{'*)
+              _di_tn=$(printf '%s' "${_di_tool}" | \
+                       shjt get name 2>/dev/null) || _di_tn="null"
+              _di_td=$(printf '%s' "${_di_tool}" | \
+                       shjt get description 2>/dev/null) || _di_td='""'
+              case "${_di_td}" in
+                ""|null|false) _di_td='""' ;;
+              esac
+              _di_ts=$(printf '%s' "${_di_tool}" | \
+                       shjt get inputSchema 2>/dev/null) || _di_ts=""
+              case "${_di_ts}" in
+                '{'*)
+                  if _di_ts_clean=$(printf '%s' "${_di_ts}" | \
+                                    shjt del -- '$schema' 2>/dev/null); then
+                    _di_ts="${_di_ts_clean}"
+                  fi
+                  ;;
+                *)
+                  _di_ts='{"type":"object","properties":{}}'
+                  ;;
+              esac
+              _di_tobj=$(
+                shjt set -N -s "function" type \
+                | shjt set -j "${_di_tn}" function name \
+                | shjt set -j "${_di_td}" function description \
+                | shjt set -j "${_di_ts}" function parameters
+              )
+              printf '%s' "${_di_tobj}" |
+                shjt set -i "${_di_tarr}" -j - - > "${_di_tarr}.tmp"
+              mv "${_di_tarr}.tmp" "${_di_tarr}"
+              ;;
+          esac
+        done
+        llm_tools_json=$(cat "${_di_tarr}")
+        rm -f "${_di_tarr}"
+        ;;
+      *)
+        llm_tools_json=""
+        ;;
+    esac
+
 ## tool feedback
     if [ -z "${llm_tools_json}" ] || [ "${llm_tools_json}" = "[]" ]; then
       printf '%s\n' "MCP: no tools loaded (tools/list empty or failed)"
       t_on=0
     else
-      _tcnt=$(printf '%s' "${llm_tools_json}" | 
-                             jq 'length' 2>/dev/null || echo 0)
+      _tcnt=$(printf '%s' "${llm_tools_json}" |
+                             shjt len 2>/dev/null) || _tcnt=0
       printf 'MCP: %s tool(s) loaded\n' "${_tcnt}"
     fi
 ## end tool feedback
@@ -1374,7 +1405,7 @@ if [ -s "${path}/meta_prompt.txt" ]; then
   cat "${path}/meta_prompt.txt"
 else 
 cat <<EOF
-Save the data that is no longer present in *NEW:* as memory. 
+Save the data that is no longer present in *NEW:* as memory with the tool write_memory. 
 No JSON.
 
 *OLD:*
@@ -1488,6 +1519,7 @@ Slash commands:
 /renamechat       Rename a chat 
 /deletechat       Deletes a chat (not current)
 /reset            Resets context
+/redraw     ESC r re-renders the terminal/double-buffer
 /help       ESC h This page
 /exit       ESC e Exit chat
 /quit       ESC q Exit chat
@@ -1584,115 +1616,281 @@ del_char()
  
 }
 
-## JSON helper functions (jq)
+## JSON helper functions (shjt + POSIX sh)
 
 json_len()
 {
-  jq 'length' "$1"
+  shjt len -i "$1"
 }
 
 json_idx_field()
 {
-  jq -r --argjson idx "$2" --arg key "$3" '
-    .[$idx] |
-    if (type == "object") and (.[$key] != null) then
-      .[$key]
-    else
-      "null"
-    end
-  ' "$1"
+  _jif_item=$(shjt get -i "$1" -- "$2" 2>/dev/null) || {
+    printf 'null\n'
+    return 0
+  }
+  case "${_jif_item}" in
+    '{'*)
+      _jif_val=$(printf '%s' "${_jif_item}" |
+        shjt get -r -- "$3" 2>/dev/null) || {
+        printf 'null\n'
+        return 0
+      }
+      printf '%s\n' "${_jif_val}"
+      ;;
+    *)
+      printf 'null\n'
+      ;;
+  esac
 }
 
 json_config_get()
 {
   if [ "$#" -ge 3 ]; then
-    jq -r --arg key "$2" --argjson idx "$3" '
-      [.[$idx]] | .[] | select(type == "object") |
-      if .[$key] != null then .[$key] else "null" end
-    ' "$1"
+    _jcg_item=$(shjt get -i "$1" -- "$3" 2>/dev/null) || return 0
+    case "${_jcg_item}" in
+      '{'*)
+        _jcg_val=$(printf '%s' "${_jcg_item}" |
+          shjt get -r -- "$2" 2>/dev/null) || _jcg_val="null"
+        printf '%s\n' "${_jcg_val}"
+        ;;
+    esac
   else
-    jq -r --arg key "$2" '
-      .[] | select(type == "object") |
-      if .[$key] != null then .[$key] else "null" end
-    ' "$1"
+    shjt each -i "$1" | while IFS= read -r _jcg_item; do
+      case "${_jcg_item}" in
+        '{'*)
+          _jcg_val=$(printf '%s' "${_jcg_item}" |
+            shjt get -r -- "$2" 2>/dev/null) || _jcg_val="null"
+          printf '%s\n' "${_jcg_val}"
+          ;;
+      esac
+    done
   fi
 }
 
 json_config_set()
 {
-  jq --arg key "$2" --arg val "$3" '
-    map(if type == "object" then .[$key] = $val else . end)
-  ' "$1" > "$1.back"
+  _jcs_i=0
+  cp "$1" "$1.back"
+  shjt each -i "$1" | while IFS= read -r _jcs_item; do
+    case "${_jcs_item}" in
+      '{'*)
+        printf '%s' "$3" |
+          shjt set -i "$1.back" -p -s - -- "${_jcs_i}" "$2" > "$1.tmp"
+        mv "$1.tmp" "$1.back"
+        ;;
+    esac
+    _jcs_i=$((_jcs_i + 1))
+  done
   mv "$1.back" "$1"
 }
 
 json_chat_append()
 {
-  {
-    cat "$1"
-    printf '\n'
-    printf '%s' "$4" | 
-      jq -Rsc --arg role "$2" --arg name "$3" '
-        { role: $role, name: $name, content: . }'
-      } | jq -s '.[0] + [.[1]]' > "$1.tmp"
+  _jca_msg=$(
+    printf '%s' "$4" |
+      shjt set -N -s - content \
+    | shjt set -s "$2" role \
+    | shjt set -s "$3" name
+  )
+  printf '%s' "${_jca_msg}" | shjt set -i "$1" -p -j - - > "$1.tmp"
   mv "$1.tmp" "$1"
 }
 
 json_make_user_msg()
 {
-  jq -Rsc '[{ role: "user", content: . }]'
+  _jmu_obj=$(
+    shjt set -N -s - content \
+    | shjt set -s "user" role
+  )
+  printf '[%s]\n' "${_jmu_obj}"
 }
 
 json_get_path()
 {
-  _jgp_path=$(
-    if [ "$#" -eq 0 ]; then
-      printf '[]\n'
-    else
-      printf '%s\0' "$@" | jq -Rsc 'split("\u0000")[:-1]'
-    fi
-  )
-  jq -r --argjson path "${_jgp_path}" '
-    reduce $path[] as $k (.;
-      if type == "object" then .[$k]
-      elif (type == "array") and ($k | test("^[0-9]+$")) then .[$k | tonumber]
-      else null
-      end
-    ) |
-    if . == null or . == false then empty
-    elif (type == "object") or (type == "array") then tojson
-    else .
-    end
-  ' 2>/dev/null || true
+  _jgp_val=$(shjt get -- "$@" 2>/dev/null) || return 0
+  case "${_jgp_val}" in
+    null|false) return 0 ;;
+    *) printf '%s' "${_jgp_val}" | shjt get -r 2>/dev/null || true ;;
+  esac
+}
+
+json_array_append()
+{
+  _jaa_tmp="/tmp/aichat.jaa.$$"
+  printf '%s\n' "$1" > "${_jaa_tmp}"
+  printf '%s' "$2" | shjt set -i "${_jaa_tmp}" -j - -
+  rm -f "${_jaa_tmp}"
+}
+
+json_tool_calls_len()
+{
+  _tcl_arr=$(shjt get choices 0 message tool_calls 2>/dev/null) || _tcl_arr=""
+  case "${_tcl_arr}" in
+    '['*) printf '%s' "${_tcl_arr}" | shjt len 2>/dev/null || printf '0\n' ;;
+    *)    printf '0\n' ;;
+  esac
+}
+
+json_build_assistant_tc_msg()
+{
+  _tcm_m=$(shjt get choices 0 message 2>/dev/null) || _tcm_m='{}'
+  _tcm_r=$(printf '%s' "${_tcm_m}" | \
+           shjt get role 2>/dev/null) || _tcm_r=""
+  case "${_tcm_r}" in
+    ""|null|false) _tcm_r='"assistant"' ;;
+  esac
+  _tcm_c=$(printf '%s' "${_tcm_m}" | \
+           shjt get content 2>/dev/null) || _tcm_c=""
+  case "${_tcm_c}" in
+    ""|null|false) _tcm_c='null' ;;
+  esac
+  _tcm_t=$(printf '%s' "${_tcm_m}" | \
+           shjt get tool_calls 2>/dev/null) || _tcm_t=""
+  case "${_tcm_t}" in
+    "") _tcm_t='null' ;;
+  esac
+
+  printf '%s' "${_tcm_c}" |
+    shjt set -N -j - content \
+  | shjt set -j "${_tcm_r}" role \
+  | shjt set -j "${_tcm_t}" tool_calls
+}
+
+json_parse_tc()
+{
+  _ptf_tc="$1"
+  tc_id=""
+  tc_name=""
+  tc_args='{}'
+
+  case "${_ptf_tc}" in
+    '{'*) ;;
+    *) return 0 ;;
+  esac
+
+  _ptf_id=$(printf '%s' "${_ptf_tc}" | \
+            shjt get id 2>/dev/null) || _ptf_id=""
+
+  case "${_ptf_id}" in
+    ""|null|false) tc_id="" ;;
+    *) tc_id=$(printf '%s' "${_ptf_id}" | \
+               shjt get -r 2>/dev/null) || tc_id="" ;;
+  esac
+
+  _ptf_fn=$(printf '%s' "${_ptf_tc}" | \
+            shjt get function 2>/dev/null) || _ptf_fn=""
+
+  case "${_ptf_fn}" in
+    '{'*)
+      _ptf_nm=$(printf '%s' "${_ptf_fn}" | \
+                shjt get name 2>/dev/null) || _ptf_nm=""
+
+      case "${_ptf_nm}" in
+        ""|null|false) tc_name="" ;;
+        *) tc_name=$(printf '%s' "${_ptf_nm}" | \
+                     shjt get -r 2>/dev/null) || tc_name="" ;;
+      esac
+
+      _ptf_ar=$(printf '%s' "${_ptf_fn}" | \
+                shjt get arguments 2>/dev/null) || _ptf_ar=""
+
+      case "${_ptf_ar}" in
+        '"'*)
+          if ! tc_args=$(printf '%s' "${_ptf_ar}" | \
+                         shjt str -r 2>/dev/null | shjt get 2>/dev/null); then
+            tc_args='{}'
+          fi
+          ;;
+        '{'*|[0-9]*|-[0-9]*)
+          tc_args="${_ptf_ar}"
+          ;;
+        *)
+          tc_args='{}'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+json_build_tool_msg()
+{
+  shjt set -N -s - content \
+  | shjt set -s "tool" role \
+  | shjt set -s "$1" tool_call_id \
+  | shjt set -s "$2" name
+}
+
+json_match_id_obj()
+{
+  _jmo_obj="$1"
+  _jmo_id="$2"
+  _jmo_mode="$3"
+
+  case "${_jmo_obj}" in
+    '{'*) ;;
+    *) return 1 ;;
+  esac
+
+  _jmo_lid=$(printf '%s' "${_jmo_obj}" | shjt get id 2>/dev/null) || return 1
+  case "${_jmo_lid}" in
+    '"'*) _jmo_lid=$(printf '%s' "${_jmo_lid}" | \
+                     shjt get -r 2>/dev/null) || return 1 ;;
+  esac
+
+  awk -v a="${_jmo_lid}" -v b="${_jmo_id}" '
+    BEGIN {
+      if (a ~ /^-?[0-9]+(\.[0-9]+)?$/ && (a + 0) == (b + 0)) exit 0
+      exit 1
+    }
+  ' 2>/dev/null || return 1
+
+  if [ "${_jmo_mode}" = "tools" ]; then
+    _jmo_res=$(printf '%s' "${_jmo_obj}" | \
+               shjt get result 2>/dev/null) || return 1
+    case "${_jmo_res}" in
+      '{'*)
+        _jmo_tools=$(printf '%s' "${_jmo_res}" | \
+                     shjt get tools 2>/dev/null) || return 1
+        case "${_jmo_tools}" in
+          ""|null|false) return 1 ;;
+        esac
+        printf '%s\n' "${_jmo_tools}"
+        return 0
+        ;;
+      *) return 1 ;;
+    esac
+  fi
+
+  printf '%s\n' "${_jmo_obj}"
+  return 0
 }
 
 json_find_by_id()
 {
-  jq -Rcn --argjson id "$1" --arg mode "${2:-}" '
-    limit(1;
-      inputs |
-      try fromjson catch empty |
-      select(
-        (type == "object") and
-        (.id | 
-          (type == "number") or 
-          (type == "string" and test("^-?[0-9]+(?:\\.[0-9]+)?$"))
-        ) and
-        ((.id | tonumber) == $id)
-      ) |
-      if $mode == "tools" then
-        select(
-          (.result | type == "object") and 
-          (.result.tools != null) and 
-          (.result.tools != false)
-        ) |
-        .result.tools
-      else
-        .
-      end
-    )
-  ' 2>/dev/null || true
+  _jfi_id="$1"
+  _jfi_mode="${2:-}"
+  _jfi_tmp="/tmp/aichat.jfi.$$"
+  cat > "${_jfi_tmp}"
+
+  _jfi_found=0
+  while IFS= read -r _jfi_line || [ -n "${_jfi_line}" ]; do
+    [ -z "${_jfi_line}" ] && continue
+    _jfi_obj=$(printf '%s' "${_jfi_line}" | shjt get 2>/dev/null) || continue
+    if json_match_id_obj "${_jfi_obj}" "${_jfi_id}" "${_jfi_mode}"; then
+      _jfi_found=1
+      break
+    fi
+  done < "${_jfi_tmp}"
+
+  if [ "${_jfi_found}" -eq 0 ]; then
+    _jfi_obj=$(shjt get -i "${_jfi_tmp}" 2>/dev/null) || _jfi_obj=""
+    json_match_id_obj "${_jfi_obj}" "${_jfi_id}" "${_jfi_mode}" || true
+  fi
+
+  rm -f "${_jfi_tmp}"
 }
+
 
 ##### Programm here
 
