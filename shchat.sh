@@ -9,9 +9,8 @@
 #    MCP is meant for @home and supports only one URL
 #     
 #
-# Requires shui-tools, awk, curl, md2ansi
+# Requires shui-tools, awk, curl
 # https://github.com/manfredguentner/shui-tools
-# https://github.com/manfredguentner/md2ansi.pl
 #
 # Requieres tinymcp IF -s3 is used. -s3 is VERY EXPERIMENTAL !!
 # https://github.com/manfredguentner/tinymcp
@@ -28,11 +27,11 @@ set -eu
 ## Configuration
 
 # llm server
-lurl="http://127.0.0.1:9931"
+lurl="http://192.168.178.67:9931"
 #lapikey="e1d3e55943f0c37c45ed8b30be40ad44d3c6af00680fcaaedfc0033183447d8b"
 lapikey=""
 # MCP 2.0 tool server
-turl="http://127.0.0.1:8000/mcp"
+turl="http://192.168.178.18:8000/mcp"
 
 
 ## End of Configuration
@@ -76,7 +75,7 @@ main()
                 printf "\n" | tee -a "${chatdbuf}"
               fi
               json_idx_field "${chatson}" "$i" "content" |
-              md2ansi -x | tee -a "${chatdbuf}"
+              shmd -x | tee -a "${chatdbuf}"
               printf "\n" | tee -a "${chatdbuf}"
               i=$((i+1))
             done
@@ -356,7 +355,7 @@ main()
     printf "\033[2A\033[2K"
     
     shbar -p "${you}" -bum | tee -a "${chatdbuf}"
-    printf "\n%s\n\n" "${gump}" | md2ansi -x -w "${twidth}" | 
+    printf "\n%s\n\n" "${gump}" | shmd -x -w "${twidth}" | 
       tee -a "${chatdbuf}"
     
     # append it to chat json
@@ -444,7 +443,7 @@ main()
         shbar -p "${char}" -bum | tee -a "${chatdbuf}"
         tmp="Tool limit reached (max. 10 calls)"
         printf "\n%s\n\n" "${tmp}" |
-                        md2ansi -x |
+                        shmd -x |
                         tee -a "${chatdbuf}"
 
         # append answer to the context
@@ -511,7 +510,7 @@ main()
 
       shbar -p "${char}" -bum | tee -a "${chatdbuf}"
       printf "\n%s\n\n" "${answer}" | 
-                        md2ansi -x | 
+                        shmd -x | 
                         tee -a "${chatdbuf}"
     
       # append answer to the context
