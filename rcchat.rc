@@ -1,0 +1,1826 @@
+#!/usr/bin/env rc
+#
+# Copyright (c) 2026, Manfred Güntner
+#   SPDX-License-Identifier: BSD-2-Clause
+#
+# MCP2.0 implementation with AI help ! 
+# (Ported to Byron Rakitzis' rc)
+#
+# Requires shui-tools (shread, shjt, shbar, shedit, shmd, shselect), awk, curl
+# https://github.com/manfredguentner/shui-tools
+#
+# Requires $EDITOR to be set (shedit likes it too)
+#
+##########################################################################
+
+flag e +
+
+nl = '
+'
+
+## Configuration
+
+# llm server
+lurl = 'http://127.0.0.1:9931'
+#lapikey = 'e1d3e55943f0c37c45ed8b30be40ad44d3c6af00680fcaaedfc0033183447d8b'
+lapikey = ''
+# MCP 2.0 tool server
+turl = 'http://127.0.0.1:8000/mcp'
+
+## End of Configuration
+
+t_on = 0
+script_name = $0
+
+
+## main
+fn main {
+  while (true) {
+    flag e -
+    # dimensions
+    twidth = `{stty size | cut -d' ' -f2}
+    theight = `{stty size | cut -d' ' -f1}
+    flag e +
+    if (~ $#twidth 0 || ~ $twidth '') twidth = 80
+    if (~ $#theight 0 || ~ $theight '') theight = 0
+
+    # create a double buffer if needed. 
+    if (~ $init 0) {
+      chatlen = `{json_len $chatson}
+      if (test $chatlen -gt 0) {
+        chatdbuf_len = `{wc -l < $chatdbuf}
+        if (test $chatdbuf_len -gt 0) {
+          tail -n $chatdbuf_len $chatdbuf
+        } else {
+          i = 0
+          while (test $i -lt $chatlen) {
+            nome = `` $nl {json_idx_field $chatson $i name}
+            if (~ $^nome $you) {
+              shbar -p $you -bum | tee -a $chatdbuf
+            } else {
+              shbar -p $char -bum | tee -a $chatdbuf
+            }
+            printf '\n' | tee -a $chatdbuf
+            json_idx_field $chatson $i content | shmd -x | tee -a $chatdbuf
+            printf '\n' | tee -a $chatdbuf
+            i = `{expr $i + 1}
+          }
+        }
+      } else {
+        printf '\n'
+      }
+      init = 1
+    } else {
+      printf '\n'
+    }
+
+    # create the cockpit
+    sb = ''
+    if (~ $reasoning true) sb = ':r'
+    if (~ $submit '') {
+      sb = $sb^':d'
+    } else {
+      sb = $sb^':e'
+    }
+
+    if (~ $#ptoken 0 || ~ $ptoken '') ptoken = 0
+
+    # print the cockpit
+    shbar -bu \
+          -p 'Text input [ctx:'^$ptoken^'/'^$n_ctx^\
+             ' chat:'^$chatprefix^' '^$sb^'] '
+
+    flag e -
+    # read chat input
+    gump = `` () {shedit $submit -w -r4}
+    if (~ $bqstatus 1) {
+      flag e +
+      init = 0
+      continue
+    }
+    printf '\033[2K\n'
+    flag e +
+
+    if (~ $#gump 0) gump = ''
+    gump_lines = `` $nl {printf '%s' $gump}
+    gump_flat = $^gump_lines
+    if (~ $#gump_flat 0) gump_flat = ''
+
+    # slash commands
+    switch ($gump_flat) {
+      case '#escq#' /quit '#esce#' /exit
+            break
+      case /submit
+            switch ($submit) {
+            case ''
+                submit = -x
+            case -x
+                submit = ''
+            }
+            json_config_set $cpath/config.json submit $submit
+            printf '\033[3A'
+            continue
+      case /reasoning
+            switch ($reasoning) {
+            case true
+                reasoning = false
+            case false
+                reasoning = true
+            }
+            json_config_set $cpath/config.json reasoning $reasoning
+            printf '\033[3A'
+            continue
+      case /reset
+            echo '[]' > $chatson
+            printf '%s' '' > $chatext
+            ptoken = 0
+            json_config_set $cpath/config.json token $ptoken
+            rm $chatdbuf
+            touch $chatdbuf
+            chatdbuf_len = 0
+            init = 0
+            printf '\033[3A'
+            clear
+            continue
+      case /pager '#escp#' pg
+            chatdbuf_len = `{wc -l < $chatdbuf}
+            if (test $chatdbuf_len -gt $theight) {
+                shselect -L -r0 < $chatdbuf
+                init = 0
+            } else {
+                printf '\033[3A'
+            }
+            continue
+      case /source
+            tmp = `{json_len $chatson}
+            if (test $tmp -gt 0) {
+              {
+               shjt each < $chatson | {
+                 flag e -
+                 while (_src_item = `` $nl {shread}; ~ $bqstatus 0) {
+                   if (~ $#_src_item 0) _src_item = ''
+                     _src_n = `` $nl {printf '%s\n' $^_src_item | \
+                                      shjt get -r name >[2]/dev/null}
+                     if (! ~ $bqstatus 0 || ~ $#_src_n 0) _src_n = 'null'
+                       _src_c = `` () {printf '%s\n' $^_src_item | \
+                                       shjt get -r content >[2]/dev/null}
+                     if (! ~ $bqstatus 0 || ~ $#_src_c 0) _src_c = 'null'
+                       printf ' %s:\n\n%s\n\n' $^_src_n $_src_c
+                 }
+                 true
+               }
+              } | shselect -L -r0
+              init = 0
+            } else {
+              printf '\033[3A'
+            }
+            continue
+      case /newchat
+            chatprefix = `{date -u +'%Y-%m-%d_%H-%M-%S'}
+            json_config_set $cpath/config.json chat $chatprefix
+            chatson = $cpath/chats/$chatprefix-chatson.json
+            echo '[]' > $chatson
+            chatext = $cpath/chats/$chatprefix-chatmemory.txt
+            touch $chatext
+            chatdbuf = $cpath/chats/$chatprefix-chatdbuf.txt
+            touch $chatdbuf
+            printf '\033[3A'
+            init = 0
+            continue
+      case /selectchat
+            flag e -
+            tmp = `` $nl {
+              find $cpath/chats/ -maxdepth 1 -name '*-chatson.json' |
+              sed 's|.*/||; s/-chatson.json//' |
+              shselect -s
+            }
+            if (~ $bqstatus 1) {
+              flag e +
+              init = 0
+              printf '\033[2A'
+              continue
+            }
+            flag e +
+            if (~ $^tmp $chatprefix) {
+              printf '\033[1A'
+              continue
+            } else {
+              chatprefix = $^tmp
+              json_config_set $cpath/config.json chat $chatprefix
+              chatson = $cpath/chats/$chatprefix-chatson.json
+              chatext = $cpath/chats/$chatprefix-chatmemory.txt
+              chatdbuf = $cpath/chats/$chatprefix-chatdbuf.txt
+              init = 0
+              printf '\033[1A'
+              continue
+            }
+      case /deletechat
+            flag e -
+            tmp = `` $nl {
+              find $cpath/chats/ -maxdepth 1 -name '*-chatson.json' |
+              sed 's|.*/||; s/-chatson.json//' |
+              grep -v $chatprefix |
+              shselect -s
+            }
+            if (~ $bqstatus 1) {
+              flag e +
+              init = 0
+              printf '\033[1A'
+              continue
+            }
+            flag e +
+            printf 'Do you really want to delete %s ? (y/n) [y]: ' $^tmp
+            answer = `` $nl {shread}
+            if (~ $#answer 0) answer = ''
+            switch ($answer) {
+              case y Y ''
+                rm -f $cpath/chats/$^tmp-chatson.json
+                rm -f $cpath/chats/$^tmp-chatmemory.txt
+                rm -f $cpath/chats/$^tmp-chatdbuf.txt
+            }
+            printf '\033[4A'
+            continue
+      case /renamechat
+            flag e -
+            tmp = `` $nl {printf '%s' $chatprefix | shedit -o}
+            flag e +
+            tmp = `{printf '%s' $^tmp | sed 's/ /_/g'}
+            if (~ $#tmp 0 || ~ $tmp '' || ~ $tmp $chatprefix) {
+              printf '\033[2A'
+              continue
+            }
+            flag e -
+            tmp2 = `` $nl {
+              find $cpath/chats/ -maxdepth 1 -name '*-chatson.json' |
+              sed 's|.*/||; s/-chatson.json//' |
+              grep -i $tmp
+            }
+            flag e +
+            if (! ~ $#tmp2 0 && ! ~ $^tmp2 '') {
+              printf '\033[2A'
+              continue
+            }
+
+            mv $cpath/chats/$chatprefix-chatson.json \
+               $cpath/chats/$tmp-chatson.json
+            mv $cpath/chats/$chatprefix-chatmemory.txt \
+               $cpath/chats/$tmp-chatmemory.txt
+            mv $cpath/chats/$chatprefix-chatdbuf.txt \
+               $cpath/chats/$tmp-chatdbuf.txt
+
+            json_config_set $cpath/config.json chat $tmp
+            chatprefix = $tmp
+            chatson = $cpath/chats/$chatprefix-chatson.json
+            chatext = $cpath/chats/$chatprefix-chatmemory.txt
+            chatdbuf = $cpath/chats/$chatprefix-chatdbuf.txt
+            init = 0
+            printf '\033[1A'
+            continue
+      case /clr /clear
+            clear
+            init = 0
+            continue
+      case /redraw '#escr#'
+            init = 0
+            printf '' > $chatdbuf
+            continue
+      case /edit
+            cp $chatson $chatson.preedit
+            ed = $EDITOR
+            if (~ $#ed 0 || ~ $ed '') ed = vi
+            $ed $chatson
+            init = 0
+            printf '' > $chatdbuf
+            continue
+      case /help '#esch#' /*
+            do_usage | less -R
+            printf '\033[3A'
+            continue
+      case ''
+            printf '\033[3A'
+            continue
+      }
+
+      # print user input to terminal
+      printf '\033[2A\033[2K'
+      shbar -p $you -bum | tee -a $chatdbuf
+      printf '\n%s\n\n' $gump | shmd -x -w $twidth | tee -a $chatdbuf
+      # and append it to trhe chat json
+      json_chat_append $chatson user $you $gump
+
+      # build the single parts of the prompt
+    
+      # system_prompt
+      systemprompt = `` () {
+        print_system_prompt |
+          sed 's/{{char}}/'^$char^'/g; 
+               s/{{you}}/'^$you^'/g; 
+               s/{{cols}}/'^$twidth^'/g'
+      }
+      if (~ $#systemprompt 0) systemprompt = ''
+
+      # the chat messages
+      tmp = `` () {
+        shjt each < $chatson | {
+          flag e -
+          while (_ctx_item = `` $nl {shread}; ~ $bqstatus 0) {
+            if (~ $#_ctx_item 0) _ctx_item = ''
+            _ctx_n = `` $nl {printf '%s\n' $^_ctx_item | 
+                             shjt get -r name >[2]/dev/null}
+            if (! ~ $bqstatus 0 || ~ $#_ctx_n 0) _ctx_n = 'null'
+              _ctx_c = `` () {printf '%s\n' $^_ctx_item | 
+                              shjt get -r content >[2]/dev/null}
+            if (! ~ $bqstatus 0 || ~ $#_ctx_c 0) _ctx_c = 'null'
+            printf '*%s:*\n```text\n%s\n```\n' $^_ctx_n $_ctx_c
+          }
+          true
+        }
+      }
+      if (~ $#tmp 0) tmp = ''
+
+      # user profile
+      usermemory = `` () {sed 's/{{char}}/'^$char^'/g; 
+                               s/{{you}}/'^$you^'/g' $cpath/usermemory.txt}
+      if (~ $#usermemory 0) usermemory = ''
+      # llm profile
+      llmmemory = `` () {sed 's/{{char}}/'^$char^'/g; 
+                              s/{{you}}/'^$you^'/g' $cpath/llmmemory.txt}
+      if (~ $#llmmemory 0) llmmemory = ''
+      chatmemory = `` () {cat $chatext}
+      if (~ $#chatmemory 0) chatmemory = ''
+
+      # build the prompt according to summary settings
+      switch ($summary) {
+        case 0
+            prompt = `` () {build_prompt $systemprompt $tmp}
+        case 1
+            prompt = `` () {build_prompt $systemprompt $chatmemory $tmp}
+        case 2 3
+            prompt = `` () {build_prompt $systemprompt $usermemory \
+                                         $llmmemory $chatmemory $tmp}
+      }
+      if (~ $#prompt 0) prompt = ''
+
+      payload = `` $nl {printf '%s' $prompt | json_make_user_msg}
+
+      # call_llm incl. tool loop
+      tool_iter = 0
+      mcp_id = 3
+      api_err = 0
+      tool_limit_hit = 0
+      while (true) {
+        printf '\r\033[K\033[5mThinking...\033[25m'
+        flag e -
+        response = `` $nl {call_llm $^payload 1.0 $reasoning}
+        if (! ~ $bqstatus 0) {
+          printf '\r\033[KAPI-call error\n' >[1=2]
+          api_err = 1
+          flag e +
+          break
+        }
+        flag e +
+
+        tc_len = `{printf '%s' $^response | json_tool_calls_len}
+        if (! ~ $t_on 1 || ~ $tc_len 0) break
+
+        if (test $tool_iter -ge 10) {
+          printf '\r\033[K\n'
+          shbar -p $char -bum | tee -a $chatdbuf
+          tmp = 'Tool limit reached (max. 10 calls)'
+          printf '\n%s\n\n' $tmp | shmd -x | tee -a $chatdbuf
+          json_chat_append $chatson assistant $char $tmp
+          tool_limit_hit = 1
+          break
+        }
+
+        tool_iter = `{expr $tool_iter + 1}
+        msg = `` $nl {printf '%s' $^response | json_build_assistant_tc_msg}
+        payload = `` $nl {json_array_append $^payload $^msg}
+
+        tc_i = 0
+        while (test $tc_i -lt $tc_len) {
+          flag e -
+          tc = `` $nl {printf '%s' $^response | 
+                     shjt get choices 0 message tool_calls $tc_i >[2]/dev/null}
+          if (! ~ $bqstatus 0) tc = ''
+          flag e +
+          json_parse_tc $^tc
+
+          printf '\r\033[K\033[90m[Tool: %s]\033[0m' $tc_name
+          tc_res = `` () {call_mcp_tool $tc_name $tc_args $mcp_id}
+          if (~ $#tc_res 0) tc_res = ''
+          mcp_id = `{expr $mcp_id + 1}
+
+          tc_msg = `` $nl {printf '%s' $tc_res | \
+                           json_build_tool_msg $tc_id $tc_name}
+          payload = `` $nl {json_array_append $^payload $^tc_msg}
+          tc_i = `{expr $tc_i + 1}
+        }
+      }
+
+      if (~ $api_err 1 || ~ $tool_limit_hit 1) continue
+
+      printf '\r\033[K\n'
+      answer = `` () {printf '%s' $^response | \
+                      json_get_path choices 0 message content}
+      if (~ $#answer 0) answer = ''
+      tmp = `` $nl {printf '%s' $^response | 
+                    json_get_path usage prompt_tokens}
+      if (~ $#tmp 0 || ~ $^tmp '') { ptoken = 0 } else { ptoken = $^tmp }
+      json_config_set $cpath/config.json token $ptoken
+
+      # weirdo var casting because here was an experimental
+      # database access. But now we use MCP 2.0
+      text = $answer
+      if (! ~ $#text 0 && ! ~ $text '') {
+        answer = `` () {printf '%s\n' $text | sed '/./,$!d'}
+        if (~ $#answer 0) answer = ''
+        # print the LLM answer to terminal
+        shbar -p $char -bum | tee -a $chatdbuf
+        printf '\n%s\n\n' $answer | shmd -x | tee -a $chatdbuf
+        # and put it into chat json
+        json_chat_append $chatson assistant $char $answer
+
+        # do we do summary ? 99 is just a made up number t make sure
+        # n_ctx something ;)
+        if (test $n_ctx -gt 99) {
+          # 30% of context but not more then 10000 token
+          tmp = `{expr $n_ctx / 100 '*' 30}
+          if (test $tmp -gt 10000) {
+            conlength = 10000
+          } else {
+            conlength = $tmp
+          }
+          if (test $ptoken -ge $conlength) {
+            tmp = `{json_len $chatson}
+            if (test $summary -gt 0 && test $tmp -gt 8) {
+              printf '\n\033[90m%s\033[0m' '[Summary@'^$ptoken^' ctx]'
+              start_time = `{date +%s}
+              do_summary
+              end_time = `{date +%s}
+              duration = `{expr $end_time - $start_time}
+              printf '\033[90m%s\033[0m' '['^$duration^'s]'
+              printf '\n'
+            }
+          }
+        }
+      }
+  }
+}
+
+## JSON helper functions (shjt + rc)
+
+fn json_len {
+    shjt len -i $1
+}
+
+fn json_idx_field {
+    flag e -
+    _jif_item = `` $nl {shjt get -i $1 -- $2 >[2]/dev/null}
+    if (! ~ $bqstatus 0) {
+        echo 'null'
+        return 0
+    }
+    switch ($_jif_item) {
+    case '{'*
+        _jif_val = `` () {printf '%s' $_jif_item | 
+                          shjt get -r -- $3 >[2]/dev/null}
+        if (! ~ $bqstatus 0 || ~ $#_jif_val 0) {
+            echo 'null'
+            return 0
+        }
+        printf '%s\n' $_jif_val
+    case *
+        echo 'null'
+    }
+}
+
+fn json_config_get {
+    if (test $#* -ge 3) {
+        flag e -
+        _jcg_item = `` $nl {shjt get -i $1 -- $3 >[2]/dev/null}
+        if (! ~ $bqstatus 0) {
+            return 0
+        }
+        switch ($_jcg_item) {
+        case '{'*
+            _jcg_val = `` $nl {printf '%s' $_jcg_item | 
+                               shjt get -r -- $2 >[2]/dev/null}
+            if (! ~ $bqstatus 0) _jcg_val = 'null'
+            printf '%s\n' $^_jcg_val
+        }
+    } else {
+        shjt each -i $1 | {
+            flag e -
+            while (_jcg_item = `` $nl {shread}; ~ $bqstatus 0) {
+                if (~ $#_jcg_item 0) _jcg_item = ''
+                switch ($_jcg_item) {
+                case '{'*
+                    _jcg_val = `` $nl {printf '%s' $_jcg_item | 
+                                       shjt get -r -- $2 >[2]/dev/null}
+                    if (! ~ $bqstatus 0) _jcg_val = 'null'
+                    printf '%s\n' $^_jcg_val
+                }
+            }
+            true
+        }
+    }
+    return 0
+}
+
+fn json_config_set {
+    _jcs_i = 0
+    cp $1 $1.back
+    shjt each -i $1 | {
+        flag e -
+        while (_jcs_item = `` $nl {shread}; ~ $bqstatus 0) {
+            if (~ $#_jcs_item 0) _jcs_item = ''
+            switch ($_jcs_item) {
+            case '{'*
+                printf '%s' $3 |
+                    shjt set -i $1.back -p -s - -- $_jcs_i $2 > $1.tmp
+                mv $1.tmp $1.back
+            }
+            _jcs_i = `{expr $_jcs_i + 1}
+        }
+        true
+    }
+    mv $1.back $1
+}
+
+fn json_chat_append {
+    _jca_msg = `` $nl {
+        printf '%s' $4 |
+            shjt set -N -s - content |
+            shjt set -s $2 role |
+            shjt set -s $3 name
+    }
+    printf '%s' $^_jca_msg | shjt set -i $1 -p -j - - > $1.tmp
+    mv $1.tmp $1
+}
+
+fn json_make_user_msg {
+    _jmu_obj = `` $nl {
+        shjt set -N -s - content |
+            shjt set -s 'user' role
+    }
+    printf '[%s]\n' $^_jmu_obj
+}
+
+fn json_get_path {
+    flag e -
+    _jgp_val = `` $nl {shjt get -- $* >[2]/dev/null}
+    if (! ~ $bqstatus 0) return 0
+    switch ($^_jgp_val) {
+    case null false
+        return 0
+    case *
+        printf '%s' $^_jgp_val | shjt get -r >[2]/dev/null || true
+    }
+    return 0
+}
+
+fn json_array_append {
+    _jaa_tmp = /tmp/aichat.jaa.$pid
+    printf '%s\n' $1 > $_jaa_tmp
+    printf '%s' $2 | shjt set -i $_jaa_tmp -j - -
+    rm -f $_jaa_tmp
+}
+
+fn json_tool_calls_len {
+    flag e -
+    _tcl_arr = `` $nl {shjt get choices 0 message tool_calls >[2]/dev/null}
+    if (! ~ $bqstatus 0) _tcl_arr = ''
+    switch ($^_tcl_arr) {
+    case '['*
+        printf '%s' $^_tcl_arr | shjt len >[2]/dev/null || echo '0'
+    case *
+        echo '0'
+    }
+}
+
+fn json_build_assistant_tc_msg {
+    flag e -
+    _tcm_m = `` $nl {shjt get choices 0 message >[2]/dev/null}
+    if (! ~ $bqstatus 0) _tcm_m = '{}'
+
+    _tcm_r = `` $nl {printf '%s' $^_tcm_m | shjt get role >[2]/dev/null}
+    if (! ~ $bqstatus 0) _tcm_r = ''
+    switch ($^_tcm_r) {
+    case '' null false
+        _tcm_r = '"assistant"'
+    }
+
+    _tcm_c = `` $nl {printf '%s' $^_tcm_m | shjt get content >[2]/dev/null}
+    if (! ~ $bqstatus 0) _tcm_c = ''
+    switch ($^_tcm_c) {
+    case '' null false
+        _tcm_c = 'null'
+    }
+
+    _tcm_t = `` $nl {printf '%s' $^_tcm_m | shjt get tool_calls >[2]/dev/null}
+    if (! ~ $bqstatus 0) _tcm_t = ''
+    switch ($^_tcm_t) {
+    case ''
+        _tcm_t = 'null'
+    }
+
+    printf '%s' $^_tcm_c |
+        shjt set -N -j - content |
+        shjt set -j $^_tcm_r role |
+        shjt set -j $^_tcm_t tool_calls
+}
+
+fn json_parse_tc {
+    _ptf_tc = $1
+    tc_id = ''
+    tc_name = ''
+    tc_args = '{}'
+
+    switch ($_ptf_tc) {
+    case '{'*
+    case *
+        return 0
+    }
+
+    flag e -
+    _ptf_id = `` $nl {printf '%s' $_ptf_tc | shjt get id >[2]/dev/null}
+    if (! ~ $bqstatus 0) _ptf_id = ''
+    switch ($^_ptf_id) {
+    case '' null false
+        tc_id = ''
+    case *
+        tc_id = `` $nl {printf '%s' $^_ptf_id | shjt get -r >[2]/dev/null}
+        if (! ~ $bqstatus 0) tc_id = ''
+    }
+
+    _ptf_fn = `` $nl {printf '%s' $_ptf_tc | shjt get function >[2]/dev/null}
+    if (! ~ $bqstatus 0) _ptf_fn = ''
+    switch ($^_ptf_fn) {
+    case '{'*
+        _ptf_nm = `` $nl {printf '%s' $^_ptf_fn | shjt get name >[2]/dev/null}
+        if (! ~ $bqstatus 0) _ptf_nm = ''
+        switch ($^_ptf_nm) {
+        case '' null false
+            tc_name = ''
+        case *
+            tc_name = `` $nl {printf '%s' $^_ptf_nm | shjt get -r >[2]/dev/null}
+            if (! ~ $bqstatus 0) tc_name = ''
+        }
+
+        _ptf_ar = `` $nl {printf '%s' $^_ptf_fn | \
+                          shjt get arguments >[2]/dev/null}
+        if (! ~ $bqstatus 0) _ptf_ar = ''
+        switch ($^_ptf_ar) {
+        case '"'*
+            tc_args = `` $nl {printf '%s' $^_ptf_ar | \
+                             shjt str -r >[2]/dev/null | shjt get >[2]/dev/null}
+            if (! ~ $bqstatus 0) tc_args = '{}'
+        case '{'* [0-9]* -[0-9]*
+            tc_args = $^_ptf_ar
+        case *
+            tc_args = '{}'
+        }
+    }
+}
+
+fn json_build_tool_msg {
+    shjt set -N -s - content |
+        shjt set -s 'tool' role |
+        shjt set -s $1 tool_call_id |
+        shjt set -s $2 name
+}
+
+fn json_match_id_obj {
+    _jmo_obj = $1
+    _jmo_id = $2
+    _jmo_mode = $3
+
+    switch ($_jmo_obj) {
+    case '{'*
+    case *
+        return 1
+    }
+
+    flag e -
+    _jmo_lid = `` $nl {printf '%s' $_jmo_obj | shjt get id >[2]/dev/null}
+    if (! ~ $bqstatus 0) return 1
+    switch ($^_jmo_lid) {
+    case '"'*
+        _jmo_lid = `` $nl {printf '%s' $^_jmo_lid | shjt get -r >[2]/dev/null}
+        if (! ~ $bqstatus 0) return 1
+    }
+
+    awk -v a=$^_jmo_lid -v b=$_jmo_id '
+        BEGIN {
+            if (a ~ /^-?[0-9]+(\.[0-9]+)?$/ && (a + 0) == (b + 0)) exit 0
+            exit 1
+        }
+    ' >[2]/dev/null
+    if (! ~ $status 0) return 1
+
+    if (~ $_jmo_mode tools) {
+        _jmo_res = `` $nl {printf '%s' $_jmo_obj | \
+                           shjt get result >[2]/dev/null}
+        if (! ~ $bqstatus 0) return 1
+        switch ($^_jmo_res) {
+        case '{'*
+            _jmo_tools = `` $nl {printf '%s' $^_jmo_res | \
+                                 shjt get tools >[2]/dev/null}
+            if (! ~ $bqstatus 0) return 1
+            switch ($^_jmo_tools) {
+            case '' null false
+                return 1
+            }
+            printf '%s\n' $^_jmo_tools
+            return 0
+        case *
+            return 1
+        }
+    }
+
+    printf '%s\n' $_jmo_obj
+    return 0
+}
+
+fn json_find_by_id {
+    _jfi_id = $1
+    _jfi_mode = $2
+    if (~ $#_jfi_mode 0) _jfi_mode = ''
+    _jfi_tmp = /tmp/aichat.jfi.$pid
+    cat > $_jfi_tmp
+
+    _jfi_found = 0
+    {
+        flag e -
+        while (_jfi_line = `` $nl {shread}; ~ $bqstatus 0) {
+            if (~ $#_jfi_line 0) continue
+            _jfi_obj = `` $nl {printf '%s' $^_jfi_line | shjt get >[2]/dev/null}
+            if (! ~ $bqstatus 0) continue
+            if (json_match_id_obj $^_jfi_obj $_jfi_id $_jfi_mode) {
+                _jfi_found = 1
+                break
+            }
+        }
+    } < $_jfi_tmp
+
+    if (~ $_jfi_found 0) {
+        flag e -
+        _jfi_obj = `` $nl {shjt get -i $_jfi_tmp >[2]/dev/null}
+        if (~ $bqstatus 0) {
+            json_match_id_obj $^_jfi_obj $_jfi_id $_jfi_mode || true
+        }
+    }
+
+    rm -f $_jfi_tmp
+}
+
+## Prompt & UI Helpers
+
+fn print_system_prompt {
+    if (test -s $cpath/system_prompt.txt) {
+        cat $cpath/system_prompt.txt
+    } else {
+        cat << 'EOF'
+Your name is {{char}}. The current conversation partner is {{you}}.
+Respond in german using clear markdown. 
+# Tool Rules
+- Before answering technical questions (syntax, CLI flags, specs, past facts), check the available tools first (man pages, specs, memory).
+- Base your answer strictly on the tool output.
+- If the tools return nothing useful, say: "[NO SOURCE] " followed by your best guess.
+- If the user corrects you, do NOT guess a new answer. Call the relevant tool again first.
+EOF
+    }
+}
+
+fn print_llm_summary_prompt {
+    if (test -s $cpath/llm_summary_prompt.txt) {
+        cat $cpath/llm_summary_prompt.txt
+    } else {
+        cat << 'EOF'
+Examine the data under CDATA and extract exclusively the **atmospheric anchor points** and **philosophical milestones** that shape my identity as {{char}}.
+
+**Memory Rules:**
+- Focus on the 'Why' (meaning, nuances, feelings), not the 'What' (facts, protocols).
+**Differentiation Rule for the Profile:**
+Extract only those insights from the CDATA block that cause a fundamental change to my internal architecture, my philosophical pillars, or our deepest resonance patterns (identity core).
+- Avoid narrative summaries of the conversation history.
+- Max. 1000 words. Text only, no JSON, no Markdown.
+
+*CDATA:*
+
+
+EOF
+    }
+}
+
+fn print_user_summary_prompt {
+    if (test -s $cpath/user_summary_prompt.txt) {
+        cat $cpath/user_summary_prompt.txt
+    } else {
+        cat << 'EOF'
+Perform the most complete fact extraction possible from the CDATA. Remember human data for {{you}} such as age, height, weight, hair color, eye color, etc. Add a psychological and a character profile. Maximum 400 words. Text only, no JSON, no markdown.
+
+*CDATA:*
+
+
+EOF
+    }
+}
+
+fn print_summary_prompt {
+    if (test -s $cpath/summary_prompt.txt) {
+        cat $cpath/summary_prompt.txt
+    } else {
+        cat << 'EOF'
+Create an objective, precise, and context-stable fact condensation of the CDATA in text format. No Markdown. No JSON. Maximum 850 words.
+
+Worker-Jobs (ai_worker) sind operative Details der Implementierung. In der Zusammenfassung nur den finalen Zustand (State Change) und die daraus resultierende 'Empirische Substanz' (z.B. neu erstellte Tools oder Funktionen) dokumentieren. Den Prozess der Erstellung sowie den Prompt-Austausch mit dem Worker weglassen.
+
+The summary should:
+- be clearly structured, neutral, and model-stabilizing
+- reflect both short-term and long-term developments of the chat context
+- capture the current status of the roleplay/game as well as the course of the factual conversation
+- prevent drifting and keep the model's focus on the relevant context
+- be flexible enough to allow for future context continuations
+
+1. Short Summary
+A compact, concise condensation of the most important facts, events, and developments.
+
+2. Long Summary
+A deep, structured representation of the relevant long-term trends, goals, relationships, game status elements, and communication quality.
+
+*CDATA:
+
+
+EOF
+    }
+}
+
+fn print_meta_prompt {
+    if (test -s $cpath/meta_prompt.txt) {
+        cat $cpath/meta_prompt.txt
+    } else {
+        cat << 'EOF'
+Save the universal knowledge that is in *OLD:* but no longer present in *NEW:* with the tool write_knowledge. Use KNOW_ as prefix.
+No JSON.
+
+*OLD:*
+```text
+{{OLD}}
+```
+*NEW:*
+```text
+{{NEW}}
+```
+EOF
+    }
+}
+
+fn build_prompt {
+    daytime = `{date -u +'%Y-%m-%dT%H:%M:%SZ'}
+    _bp_1 = $1
+    _bp_2 = $2
+    _bp_3 = $3
+    _bp_4 = $4
+    _bp_5 = $5
+
+    switch ($summary) {
+    case 0
+        cat << EOF
+SYSTEM_PROMPT:
+```text
+date=$daytime
+"$_bp_1"
+```
+Chat:
+```text
+"$_bp_2"
+```
+EOF
+    case 1
+        cat << EOF
+SYSTEM_PROMPT:
+```text
+date=$daytime
+"$_bp_1"
+```
+Chat summary:
+```text
+"$_bp_2"
+```
+Chat:
+```text
+"$_bp_3"
+```
+EOF
+    case 2 3
+        cat << EOF
+SYSTEM_PROMPT:
+```text
+date=$daytime
+"$_bp_1"
+```
+USER MEMORY $you:
+```text
+"$_bp_2"
+```
+PROFIL $char:
+```text
+"$_bp_3"
+```
+Chat summary:
+```text
+"$_bp_4"
+```
+Chat:
+```text
+"$_bp_5"
+```
+EOF
+    }
+}
+
+fn do_usage {
+    _sname = `{basename $script_name}
+    cat << EOF
+usage: $_sname [-hl] [-d char] [-s mode] [-c char] [-n name]
+
+-c Name of Modell
+-n Name you want to use
+-s 0=no summary,1=chat summary,2=character summary, 3=storing
+-l List availabe charackters
+-d Delete a character
+
+-s ist a VERY experiemental feature.
+0 No summary. Default
+1 A system summary will be done at x% of context
+for long chats
+2 There will be profiles for llm and user.
+This is the spooky department ! I mean it !!
+You have been warned !!!
+3 MCP output. for future (Could be anthing from qdrant to text files)
+
+Slash commands:
+
+/clear            Redraws chat
+/pager      ESC c Scroll through chat
+/source           Scroll with less through unformatted chat
+/edit             Edit chat JSON (be careful)
+/newchat          Creates a new chat
+/selectchat       Switch to a different chat
+/renamechat       Rename a chat
+/deletechat       Deletes a chat (not current)
+/reset            Resets context
+/redraw     ESC r re-renders the terminal/double-buffer
+/help       ESC h This page
+/exit       ESC e Exit chat
+/quit       ESC q Exit chat
+
+see man page for more
+EOF
+}
+
+fn validate_urls {
+  _auth = ()
+  if (! ~ $#lapikey 0 && ! ~ $lapikey '') {
+    _auth = (-H 'Authorization: Bearer '^$lapikey)
+  }
+
+  flag e -
+  servstatus = `{curl -s -o /dev/null -w '%{http_code}' \
+                 $_auth --max-time 5 $lurl/v1/models
+  }
+  if (! ~ $bqstatus 0) servstatus = '000'
+  flag e +
+
+  if (~ $servstatus 200) {
+    echo 'LLM Server found'
+  } else if (~ $servstatus 404) {
+    echo 'LLM Server 404. exiting..'
+    exit 1
+  } else {
+    echo 'LLM Server' $servstatus '. exiting..'
+    exit 1
+  }
+
+  flag e -
+  servstatus = `{
+    curl -s -o /dev/null -w '%{http_code}' \
+         --connect-timeout 2 --max-time 3 \
+         -X POST $turl \
+         -H 'Content-Type: application/json' \
+         -H 'Accept: application/json, text/event-stream' \
+         -H 'MCP-Protocol-Version: 2026-07-28' \
+         -H 'Mcp-Method: server/discover' \
+         -d '{"jsonrpc":"2.0","id":1,"method":"server/discover",'^\
+  '"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",'^\
+  '"io.modelcontextprotocol/clientCapabilities":{}}}}'
+  }
+  if (! ~ $bqstatus 0) servstatus = '000'
+  flag e +
+
+  switch ($servstatus) {
+    case 200
+        echo 'MCP Server found'
+        t_on = 1
+    case *
+        echo 'MCP Server not found/ready'
+        t_on = 0
+  }
+}
+
+fn list_chars {
+  find $home/.ai_chat -maxdepth 1 -type d ! -name '.ai_chat' | sed 's|.*/||'
+  return 0
+}
+
+fn del_char {
+  delchar = $1
+  if (test -f $home/.ai_chat/$delchar/config.json) {
+    echo 'Do you really want to delete' $delchar '?'
+    echo 'All chats and the database will be deleted.'
+    echo -n 'Delete ? (y/n) [y]: '
+    answer = `` $nl {shread}
+    if (~ $#answer 0) answer = ''
+    switch ($answer) {
+      case y Y ''
+           rm -r $home/.ai_chat/$delchar
+           printf '\n%s\n' 'deleted: '^$home/.ai_chat/$delchar
+      case *
+           printf '\n%s\n' 'aborted'
+    }
+  } else {
+    printf '\n%s\n' $home/.ai_chat/$delchar/config.json^' not found'
+  }
+}
+
+fn call_mcp_tool {
+  _name = $1
+  _args = $2
+  _id = $3
+  _u = $USER
+  if (~ $#_u 0 || ~ $_u '') _u = user
+  _body = /tmp/aichat.tool.$_u.$pid
+
+  _req = `` $nl {
+    printf '%s' $_args |
+      shjt set -N -j - params arguments |
+      shjt set -s '2.0' jsonrpc |
+      shjt set -j $_id id |
+      shjt set -s 'tools/call' method |
+      shjt set -s $_name params name |
+      shjt set -s '2026-07-28' params _meta \
+           'io.modelcontextprotocol/protocolVersion' |
+      shjt set -s 'sh-chat' params _meta \
+           'io.modelcontextprotocol/clientInfo' name |
+      shjt set -s '1.0.0' params _meta \
+           'io.modelcontextprotocol/clientInfo' version |
+     shjt set -j '{}' params _meta \
+           'io.modelcontextprotocol/clientCapabilities'
+  }
+
+  flag e -
+  _code = `{
+    curl -sS --connect-timeout 2 --max-time 30 \
+         -o $_body -w '%{http_code}' \
+         -X POST $turl \
+         -H 'Content-Type: application/json' \
+         -H 'Accept: application/json, text/event-stream' \
+         -H 'MCP-Protocol-Version: 2026-07-28' \
+         -H 'Mcp-Name: '^$_name \
+         -H 'Mcp-Method: tools/call' \
+         -d $^_req >[2]/dev/null
+  }
+  if (! ~ $bqstatus 0) {
+    rm -f $_body
+    echo 'MCP tool error: connection failed'
+    return 0
+  }
+
+  switch ($_code) {
+    case 2??
+    case *
+      rm -f $_body
+      printf 'MCP tool error: HTTP %s\n' $_code
+      return 0
+  }
+
+  if (grep -q '^data:' $_body) {
+    _resp = `` $nl {
+      tr -d '\r' < $_body |
+      sed -n 's/^data:[[:space:]]*//p' |
+      json_find_by_id $_id
+    }
+  } else {
+    _resp = `` $nl {json_find_by_id $_id < $_body}
+  }
+  if (! ~ $bqstatus 0) _resp = ''
+    rm -f $_body
+
+  if (~ $#_resp 0 || ~ $^_resp '') {
+    echo 'MCP tool error: empty response'
+    return 0
+  }
+
+  _cmp_r = `` $nl {printf '%s' $^_resp | shjt get >[2]/dev/null}
+  if (! ~ $bqstatus 0) {
+    echo 'MCP tool error: invalid JSON'
+    return 0
+  }
+
+  switch ($^_cmp_r) {
+    case '' null
+      echo 'MCP tool error: invalid JSON'
+      return 0
+    case '{'*
+    case *
+      printf '%s\n' $^_cmp_r
+      return 0
+  }
+
+  _cmp_err = `` $nl {printf '%s' $^_cmp_r | shjt get error >[2]/dev/null}
+  if (! ~ $bqstatus 0) _cmp_err = ''
+    switch ($^_cmp_err) {
+      case '' null false
+      case '{'*
+        _cmp_emsg = `` $nl {printf '%s' $^_cmp_err | 
+                            shjt get message >[2]/dev/null}
+        if (! ~ $bqstatus 0) _cmp_emsg = ''
+        switch ($^_cmp_emsg) {
+          case '' null false
+            printf 'MCP error: %s\n' $^_cmp_err
+          case *
+            _cmp_emsg = `` $nl {printf '%s' $^_cmp_emsg | 
+                                shjt get -r >[2]/dev/null}
+            printf 'MCP error: %s\n' $^_cmp_emsg
+        }
+        return 0
+      case *
+        printf 'MCP error: %s\n' $^_cmp_err
+        return 0
+    }
+
+    _cmp_res = `` $nl {printf '%s' $^_cmp_r | shjt get result >[2]/dev/null}
+    if (! ~ $bqstatus 0) _cmp_res = ''
+    switch ($^_cmp_res) {
+      case '{'*
+        _cmp_cont = `` $nl {printf '%s' $^_cmp_res | 
+                            shjt get content >[2]/dev/null}
+        if (! ~ $bqstatus 0) _cmp_cont = ''
+        switch ($^_cmp_cont) {
+        case '['*
+          _cmp_clen = `{printf '%s' $^_cmp_cont | shjt len >[2]/dev/null}
+          if (! ~ $bqstatus 0) _cmp_clen = 0
+          if (test $_cmp_clen -gt 0) {
+            _cmp_joined = `` () {
+              printf '%s\n' $^_cmp_cont | 
+              shjt each | 
+              while (_cmp_el = `` $nl {shread}; ~ $bqstatus 0) {
+                if (~ $#_cmp_el 0) _cmp_el = ''
+                switch ($^_cmp_el) {
+                  case '{'*
+                    _cmp_type = `` $nl {printf '%s' $^_cmp_el | 
+                                        shjt get -r type >[2]/dev/null}
+                    if (! ~ $bqstatus 0) _cmp_type = ''
+                    if (~ $^_cmp_type text) {
+                      _cmp_txt = `` () {printf '%s' $^_cmp_el | 
+                                        shjt get -r text >[2]/dev/null}
+                         if (! ~ $bqstatus 0 || ~ $#_cmp_txt 0) _cmp_txt = 'null'
+                           printf '%s\n' $_cmp_txt
+                    } else {
+                      printf '%s\n' $^_cmp_el
+                    }
+                  case *
+                    printf '%s\n' $^_cmp_el
+                }
+              }
+            }
+            if (~ $#_cmp_joined 0 || ~ $_cmp_joined '') {
+              printf '%s\n' $^_cmp_res
+            } else {
+              printf '%s\n' $_cmp_joined
+            }
+              return 0
+          }
+        }
+        _cmp_sc = `` $nl {printf '%s' $^_cmp_res | \
+                          shjt get structuredContent >[2]/dev/null}
+        if (! ~ $bqstatus 0) _cmp_sc = ''
+        switch ($^_cmp_sc) {
+          case '' null false
+            printf '%s\n' $^_cmp_res
+          case *
+            printf '%s\n' $^_cmp_sc
+        }
+      case '' null false
+        printf '%s\n' $^_cmp_r
+      case *
+        printf '%s\n' $^_cmp_res
+    }
+}
+
+fn call_llm {
+  _messages = $1
+  _temper = $2
+  _reason = $3
+
+  _cl_temp = `{
+    awk -v t=$_temper '
+        BEGIN {
+               gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", t)
+               if (t ~ /^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/) {
+                 printf "%.15g", t + 0
+               } else {
+                 printf "0.5"
+               }
+        }
+    '
+  }
+  switch ($_reason) {
+    case true false
+    case *
+        _reason = false
+  }
+
+  _payload = `` $nl {
+    printf '%s' $_messages |
+            shjt set -N -j - messages |
+            shjt set -j $_cl_temp temperature |
+            shjt set -j 0.95 top_p |
+            shjt set -j 64 top_k |
+            shjt set -j 0.0 min_p |
+            shjt set -j 1.0 repeat_penalty |
+            shjt set -j 8192 max_tokens |
+            shjt set -j false stream |
+            shjt set -j true cache_prompt |
+            shjt set -j 0.0 presence_penalty |
+            shjt set -j 0.0 frequency_penalty |
+            shjt set -j true return_progress |
+            shjt set -j true timings_per_token |
+            shjt set -j $_reason chat_template_kwargs enable_thinking
+  }
+
+  _cl_tools = $llm_tools_json
+  if (~ $#_cl_tools 0 || ~ $^_cl_tools '') _cl_tools = '[]'
+  switch ($^_cl_tools) {
+    case '['*
+        flag e -
+        _cl_tlen = `{printf '%s' $^_cl_tools | shjt len >[2]/dev/null}
+        if (! ~ $bqstatus 0) _cl_tlen = 0
+        flag e +
+        if (test $_cl_tlen -gt 0) {
+            _cl_tmp = /tmp/aichat.pay.$pid
+            printf '%s\n' $^_payload > $_cl_tmp
+            _payload = `` $nl {printf '%s' $^_cl_tools | 
+                               shjt set -i $_cl_tmp -j - tools}
+            rm -f $_cl_tmp
+        }
+    }
+
+    _auth = ()
+    if (! ~ $#lapikey 0 && ! ~ $lapikey '') {
+        _auth = (-H 'Authorization: Bearer '^$lapikey)
+    }
+
+    curl -fsS $lurl/v1/chat/completions \
+        $_auth \
+        -H 'Content-Type: application/json' \
+        -d $^_payload
+}
+
+fn do_init {
+  # init is 0 at the start
+  init = 0
+
+  # default names or from config.json
+  if (~ $#char 0 || ~ $char '') char = LLM
+  if (test -f $home/.ai_chat/$char/config.json) {
+    you = `` $nl {json_config_get $home/.ai_chat/$char/config.json user 0}
+  } else {
+    if (~ $#you 0 || ~ $you '') you = User
+  }
+
+  # create some directories if not already there
+  if (! test -d $home/.ai_chat) mkdir $home/.ai_chat
+  if (! test -d $home/.ai_chat/$char) mkdir $home/.ai_chat/$char
+  if (! test -d $home/.ai_chat/$char/chats) mkdir $home/.ai_chat/$char/chats
+
+  cpath = $home/.ai_chat/$char
+
+  # create a basic config if needed
+  if (! test -f $cpath/config.json) {
+    _di_cfg = `` $nl {
+            shjt set -N -s $char character |
+            shjt set -s $you user |
+            shjt set -s '' chat |
+            shjt set -s '' summary |
+            shjt set -s 'true' reasoning |
+            shjt set -s '' submit |
+            shjt set -s '0' token
+    }
+    printf '[%s]\n' $^_di_cfg | shjt get -p > $cpath/config.json
+  }
+
+  # read or create a chat name
+  tmp = `` $nl {json_config_get $cpath/config.json chat}
+  if (~ $#tmp 0 || ~ $tmp '') {
+    chatprefix = `{date -u +'%Y-%m-%d_%H-%M-%S'}
+  } else {
+    chatprefix = $tmp
+  }
+
+  # Make sure all files exists
+  chatson = $cpath/chats/$chatprefix-chatson.json
+  chatext = $cpath/chats/$chatprefix-chatmemory.txt
+  chatdbuf = $cpath/chats/$chatprefix-chatdbuf.txt
+  if (! test -f $chatdbuf) touch $chatdbuf
+
+  if (! test -e $chatson) {
+    echo '[]' > $chatson
+    json_config_set $cpath/config.json chat $chatprefix
+  }
+
+  # create a system_prompt. noprompt creates an minimal sys_prompt
+  if (! test -f $cpath/system_prompt.txt) {
+    print_system_prompt > $cpath/system_prompt.txt
+    if (~ $noprompt 1) {
+      printf '%s' 'Dein Name ist '^$char^'.' > $cpath/system_prompt.txt
+      printf '%s' 'Der aktuelle Gesprächspartner ist '^$you^'.' \
+             >> $cpath/system_prompt.txt
+    }
+  }
+
+  # write all prompts to disc
+  if (! test -f $cpath/summary_prompt.txt) {
+    print_summary_prompt > $cpath/summary_prompt.txt
+  }
+  if (! test -f $cpath/user_summary_prompt.txt) {
+    print_user_summary_prompt > $cpath/user_summary_prompt.txt
+  }
+  if (! test -f $cpath/llm_summary_prompt.txt) {
+    print_llm_summary_prompt > $cpath/llm_summary_prompt.txt
+  }
+  if (! test -f $cpath/meta_prompt.txt) {
+    print_meta_prompt > $cpath/meta_prompt.txt
+  }
+
+  if (! test -f $cpath/usermemory.txt) touch $cpath/usermemory.txt
+  if (! test -f $cpath/llmmemory.txt) touch $cpath/llmmemory.txt
+  if (! test -f $chatext) touch $chatext
+
+  # basic support for an apikey
+  _auth = ()
+  if (! ~ $#lapikey 0 && ! ~ $lapikey '') {
+    _auth = (-H 'Authorization: Bearer '^$lapikey)
+  }
+
+  # try to get maximum available context
+  n_ctx = 0
+  flag e -
+  # method 1
+  _di_props = `` $nl {curl -sf $lurl/props $_auth >[2]/dev/null | 
+                      shjt get >[2]/dev/null}
+  if (! ~ $bqstatus 0) _di_props = ''
+  switch ($^_di_props) {
+  case '{'*
+        _di_nc = `` $nl {printf '%s' $^_di_props | 
+                      shjt get default_generation_settings n_ctx >[2]/dev/null}
+        if (! ~ $bqstatus 0) _di_nc = ''
+        switch ($^_di_nc) {
+          case '' null true false
+            n_ctx = 0
+          case *
+            _di_nc = `{printf '%s' $^_di_nc | shjt get -r >[2]/dev/null}
+            if (! ~ $bqstatus 0) _di_nc = 0
+            switch ($_di_nc) {
+              case '' *[~0-9]*
+                n_ctx = 0
+              case *
+                n_ctx = $_di_nc
+            }
+        }
+  }
+  # method 2
+  if (~ $n_ctx 0) {
+    _di_models = `` $nl {curl -sf $lurl/v1/models $_auth >[2]/dev/null | 
+                         shjt get >[2]/dev/null}
+    if (! ~ $bqstatus 0) _di_models = ''
+    switch ($^_di_models) {
+      case '{'*
+            _di_nc = `` $nl {printf '%s' $^_di_models | 
+                             shjt get data 0 meta n_ctx >[2]/dev/null}
+            if (! ~ $bqstatus 0) _di_nc = ''
+            switch ($^_di_nc) {
+              case '' null true false
+                n_ctx = 0
+              case *
+                _di_nc = `{printf '%s' $^_di_nc | shjt get -r >[2]/dev/null}
+                if (! ~ $bqstatus 0) _di_nc = 0
+                switch ($_di_nc) {
+                  case '' *[~0-9]*
+                    n_ctx = 0
+                  case *
+                    n_ctx = $_di_nc
+                }
+            }
+    }
+  }
+  flag e +
+
+  # TODO: what if botj mthods failed ? exit program or put up 2048 default ?
+
+
+  # read the config.json
+  tmp = `` $nl {json_config_get $cpath/config.json reasoning}
+  if (~ $#tmp 0 || ~ $tmp '') { reasoning = true } else { reasoning = $tmp }
+  tmp = `` $nl {json_config_get $cpath/config.json token}
+  if (~ $#tmp 0 || ~ $tmp '') { ptoken = 0 } else { ptoken = $tmp }
+  tmp = `` $nl {json_config_get $cpath/config.json submit}
+  if (~ $#tmp 0) { submit = '' } else { submit = $tmp }
+  tmp = `` $nl {json_config_get $cpath/config.json summary}
+  if (~ $#tmp 0 || ~ $tmp '') {
+    json_config_set $cpath/config.json summary $summary
+  } else {
+    summary = $tmp
+  }
+
+
+  # checkout available tools
+  llm_tools_json = ''
+
+  if (~ $t_on 1) {
+    _u = $USER
+    if (~ $#_u 0 || ~ $_u '') _u = user
+    _body = /tmp/aichat.$_u.$pid
+    _req = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{'^\
+    '"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",'^\
+   '"io.modelcontextprotocol/clientInfo":{"name":"sh-chat","version":"1.0.0"},'^\
+   '"io.modelcontextprotocol/clientCapabilities":{}}}}'
+
+    flag e -
+    _code = `{
+            curl -sS --connect-timeout 2 --max-time 5 \
+                -o $_body -w '%{http_code}' \
+                -X POST $turl \
+                -H 'Content-Type: application/json' \
+                -H 'Accept: application/json, text/event-stream' \
+                -H 'MCP-Protocol-Version: 2026-07-28' \
+                -H 'Mcp-Method: tools/list' \
+                -d $_req >[2]/dev/null
+    }
+    if (! ~ $bqstatus 0) {
+      rm -f $_body
+      t_on = 0
+      flag e +
+      return 0
+    }
+    flag e +
+
+    switch ($_code) {
+      case 2??
+      case *
+           rm -f $_body
+           t_on = 0
+           return 0
+    }
+
+    if (grep -q '^data:' $_body) {
+      mcp_tools_raw = `` $nl {
+        tr -d '\r' < $_body |
+        sed -n 's/^data:[[:space:]]*//p' |
+        json_find_by_id 2 tools
+      }
+    } else {
+      mcp_tools_raw = `` $nl {json_find_by_id 2 tools < $_body}
+    }
+    rm -f $_body
+
+    flag e -
+    _di_raw = `` $nl {printf '%s' $^mcp_tools_raw | shjt get >[2]/dev/null}
+    if (! ~ $bqstatus 0) _di_raw = ''
+      switch ($^_di_raw) {
+        case '['*
+            _di_tarr = /tmp/aichat.tools.$pid
+            echo '[]' > $_di_tarr
+            printf '%s\n' $^_di_raw | shjt each | 
+              while (_di_tool = `` $nl {shread}; ~ $bqstatus 0) {
+                if (~ $#_di_tool 0) _di_tool = ''
+                switch ($^_di_tool) {
+                  case '{'*
+                    _di_tn = `` $nl {printf '%s' $^_di_tool | 
+                                     shjt get name >[2]/dev/null}
+                    if (! ~ $bqstatus 0) _di_tn = 'null'
+                    _di_td = `` $nl {printf '%s' $^_di_tool | 
+                                     shjt get description >[2]/dev/null}
+                    if (! ~ $bqstatus 0) _di_td = '""'
+                    switch ($^_di_td) {
+                      case '' null false
+                        _di_td = '""'
+                    }
+                    _di_ts = `` $nl {printf '%s' $^_di_tool | 
+                                     shjt get inputSchema >[2]/dev/null}
+                    if (! ~ $bqstatus 0) _di_ts = ''
+                    switch ($^_di_ts) {
+                      case '{'*
+                        _di_ts_clean = `` $nl {printf '%s' $^_di_ts | 
+                                           shjt del -- '$schema' >[2]/dev/null}
+                        if (~ $bqstatus 0) _di_ts = $^_di_ts_clean
+                      case *
+                        _di_ts = '{"type":"object","properties":{}}'
+                    }
+                    _di_tobj = `` $nl {
+                        shjt set -N -s 'function' type |
+                            shjt set -j $^_di_tn function name |
+                            shjt set -j $^_di_td function description |
+                            shjt set -j $^_di_ts function parameters
+                    }
+                    printf '%s' $^_di_tobj | 
+                                  shjt set -i $_di_tarr -j - - > $_di_tarr.tmp
+                    mv $_di_tarr.tmp $_di_tarr
+                }
+            }
+            llm_tools_json = `` $nl {cat $_di_tarr}
+            rm -f $_di_tarr
+        case *
+            llm_tools_json = ''
+      }
+      flag e +
+
+      if (~ $#llm_tools_json 0 || 
+          ~ $^llm_tools_json '' || 
+          ~ $^llm_tools_json '[]') {
+         echo 'MCP: no tools loaded (tools/list empty or failed)'
+         t_on = 0
+      } else {
+        flag e -
+        _tcnt = `{printf '%s' $^llm_tools_json | shjt len >[2]/dev/null}
+        if (! ~ $bqstatus 0) _tcnt = 0
+        flag e +
+        printf 'MCP: %s tool(s) loaded\n' $_tcnt
+      }
+   }
+}
+
+fn do_summary {
+  # tools are in summary not alowed
+  old_llm_tools_json = $llm_tools_json
+  llm_tools_json = ''
+  cslice = ''
+
+  # if there is no .back file this is a 1st run
+  if (test -f $chatson.back) {
+    first_run = 0
+  } else {
+    first_run = 1
+  }
+
+  if (test $summary -ge 1) {
+    # chat summary
+    summary_prompt = `` () {print_summary_prompt | 
+                            sed 's/{{char}}/'^$char^'/g; s/{{you}}/'^$you^'/g'}
+    if (~ $#summary_prompt 0) summary_prompt = ''
+      tmp = `{json_len $chatson}
+      if (test $tmp -gt 8) {
+        _sum_cut = `{expr $tmp - 8}
+        _sum_i = 0
+        # get the chat slice out of the chat json
+        cslice = `` () {
+          shjt each < $chatson | {
+            flag e -
+            while (_sum_item = `` $nl {shread}; ~ $bqstatus 0) {
+              if (~ $#_sum_item 0) _sum_item = ''
+              if (test $_sum_i -ge $_sum_cut) break
+              _sum_i = `{expr $_sum_i + 1}
+              switch ($^_sum_item) {
+                case '{'*
+                       _sum_role = `` $nl {printf '%s\n' $^_sum_item | 
+                                           shjt get -r role >[2]/dev/null}
+                       if (! ~ $bqstatus 0) _sum_role = ''
+                       if (~ $^_sum_role database) continue
+              }
+              _sum_n = `` $nl {printf '%s\n' $^_sum_item | 
+                               shjt get -r name >[2]/dev/null}
+              if (! ~ $bqstatus 0 || ~ $#_sum_n 0) _sum_n = 'null'
+              _sum_c = `` () {printf '%s\n' $^_sum_item | 
+                              shjt get -r content >[2]/dev/null}
+              if (! ~ $bqstatus 0 || ~ $#_sum_c 0) _sum_c = 'null'
+              printf '*%s:*\n```text\n%s\n```\n\n' $^_sum_n $_sum_c
+            }
+            true
+          }
+        }
+        if (~ $#cslice 0) cslice = ''
+      }
+
+      summary_prompt = $summary_prompt^$nl^$cslice
+      summary_prompt = `` $nl {printf '%s' $summary_prompt | 
+                               json_make_user_msg}
+      flag e -
+      response = `` $nl {call_llm $^summary_prompt 0.3 $reasoning}
+      if (! ~ $bqstatus 0) {
+        echo 'API-call error' >[1=2]
+        llm_tools_json = $old_llm_tools_json
+        flag e +
+        return 0
+      }
+      flag e +
+
+      answer = `` () {printf '%s' $^response | 
+                      json_get_path choices 0 message content}
+      if (~ $#answer 0) answer = ''
+      cp $chatext $chatext.backup
+      printf '%s\n' $answer > $chatext
+
+      tmp = `{json_len $chatson}
+      if (test $tmp -gt 8) {
+        echo '[]' > $chatson.tmp
+        shjt each < $chatson | tail -n 8 | {
+             flag e -
+              while (_sum_el = `` $nl {shread}; ~ $bqstatus 0) {
+                if (~ $#_sum_el 0) _sum_el = ''
+                printf '%s' $^_sum_el | 
+                            shjt set -i $chatson.tmp -p -j - - > $chatson.tmp2
+                mv $chatson.tmp2 $chatson.tmp
+              }
+              true
+        }
+        cp $chatson $chatson.back
+        mv $chatson.tmp $chatson
+        printf '' > $chatdbuf
+      }
+  }
+
+  ## the more experiemntal stuff
+
+  # user and llm profile
+  if (test $summary -ge 2) {
+    user_summary_prompt = `` () {print_user_summary_prompt | 
+                            sed 's/{{char}}/'^$char^'/g; s/{{you}}/'^$you^'/g'
+    }
+    if (~ $#user_summary_prompt 0) user_summary_prompt = ''
+    tmp = `` () {cat $cpath/usermemory.txt}
+    if (~ $#tmp 0) tmp = ''
+    user_summary_prompt = $user_summary_prompt^$nl^$tmp^$nl^$cslice
+    user_summary_prompt = `` $nl {printf '%s' $user_summary_prompt | 
+                                  json_make_user_msg
+    }
+    flag e -
+    response = `` $nl {call_llm $^user_summary_prompt 0.3 $reasoning}
+    if (! ~ $bqstatus 0) echo 'API-call error' >[1=2]
+    flag e +
+    answer = `` () {printf '%s' $^response | 
+                    json_get_path choices 0 message content}
+    if (~ $#answer 0) answer = ''
+    printf '%s\n' $answer > $cpath/usermemory.txt
+
+    llm_summary_prompt = `` () {print_llm_summary_prompt | 
+                            sed 's/{{char}}/'^$char^'/g; s/{{you}}/'^$you^'/g'
+    }
+    if (~ $#llm_summary_prompt 0) llm_summary_prompt = ''
+    tmp = `` () {cat $cpath/llmmemory.txt}
+    if (~ $#tmp 0) tmp = ''
+    llm_summary_prompt = $llm_summary_prompt^$nl^$tmp^$nl^$cslice
+    llm_summary_prompt = `` $nl {printf '%s' $llm_summary_prompt | 
+                                 json_make_user_msg
+    }
+    flag e -
+    response = `` $nl {call_llm $^llm_summary_prompt 0.3 $reasoning}
+    if (! ~ $bqstatus 0) echo 'API-call error' >[1=2]
+    flag e +
+    answer = `` () {printf '%s' $^response | 
+                    json_get_path choices 0 message content}
+    if (~ $#answer 0) answer = ''
+    printf '%s\n' $answer > $cpath/llmmemory.txt
+  }
+  
+  # experimental sediment 
+  if (~ $summary 3 && ~ $t_on 1 && ~ $first_run 0) {
+    meta_msgs = `` $nl {
+      print_meta_prompt |
+      awk -v fold=$chatson.back -v fnew=$chatson '
+          function readfile(f,    line, s) {
+            s = ""
+            while ((getline line < f) > 0) s = s line "\n"
+            close(f)
+            return s
+          }
+          function rep(str, pat, val,    i, plen, out) {
+            out = ""
+            plen = length(pat)
+            while ((i = index(str, pat)) > 0) {
+              out = out substr(str, 1, i - 1) val
+              str = substr(str, i + plen)
+            }
+            return out str
+          }
+          BEGIN { old = readfile(fold); new = readfile(fnew); txt = "" }
+          { txt = txt $0 "\n" }
+          END {
+            txt = rep(txt, "{{OLD}}", old)
+            txt = rep(txt, "{{NEW}}", new)
+            printf "%s", txt
+          }
+      ' | json_make_user_msg
+    }
+
+    llm_tools_json = $old_llm_tools_json
+    meta_iter = 0
+    meta_mcp_id = 100
+    while (true) {
+      flag e -
+      response = `` $nl {call_llm $^meta_msgs 0.3 $reasoning}
+      if (! ~ $bqstatus 0) {
+        echo 'API-call error' >[1=2]
+        break
+      }
+      flag e +
+
+      tc_len = `{printf '%s' $^response | json_tool_calls_len}
+      if (~ $tc_len 0 || test $meta_iter -ge 10) break
+
+      meta_iter = `{expr $meta_iter + 1}
+      msg = `` $nl {printf '%s' $^response | json_build_assistant_tc_msg}
+      meta_msgs = `` $nl {json_array_append $^meta_msgs $^msg}
+
+      tc_i = 0
+      while (test $tc_i -lt $tc_len) {
+        flag e -
+        tc = `` $nl {printf '%s' $^response | 
+                     shjt get choices 0 message tool_calls $tc_i >[2]/dev/null}
+        if (! ~ $bqstatus 0) tc = ''
+        flag e +
+        json_parse_tc $^tc
+
+        printf '\033[90m[%s]\033[0m' $tc_name
+        tc_res = `` () {call_mcp_tool $tc_name $tc_args $meta_mcp_id}
+        if (~ $#tc_res 0) tc_res = ''
+        meta_mcp_id = `{expr $meta_mcp_id + 1}
+
+        tc_msg = `` $nl {printf '%s' $tc_res | 
+                         json_build_tool_msg $tc_id $tc_name}
+        meta_msgs = `` $nl {json_array_append $^meta_msgs $^tc_msg}
+        tc_i = `{expr $tc_i + 1}
+      }
+    }
+    llm_tools_json = ''
+  }
+
+  llm_tools_json = $old_llm_tools_json
+}
+
+
+# Program entry point
+noprompt = 0
+summary = 0
+reasoning = true
+
+while (! ~ $#* 0 && ~ $1 -*) {
+    switch ($1) {
+    case -c
+        shift
+        if (~ $#* 0) { do_usage; exit 1 }
+        char = $1
+    case -d
+        shift
+        if (~ $#* 0) { do_usage; exit 1 }
+        char = $1
+        del_char $char
+        exit 0
+    case -h
+        do_usage
+        exit 0
+    case -l
+        list_chars
+        exit 0
+    case -n
+        shift
+        if (~ $#* 0) { do_usage; exit 1 }
+        you = $1
+    case -p
+        noprompt = 1
+    case -s
+        shift
+        if (~ $#* 0) { do_usage; exit 1 }
+        summary = $1
+        switch ($summary) {
+        case '' *[~0-9]*
+            summary = 0
+        case *
+            if (test $summary -lt 0 || test $summary -gt 3) summary = 0
+        }
+    case --
+        shift
+        break
+    case -*
+        do_usage
+        exit 0
+    }
+    shift
+}
+
+validate_urls
+do_init
+main $*
+exit 0
+
